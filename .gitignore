@@ -1,0 +1,14 @@
+# Scratch workspace for plan execution
+.superpowers/
+
+# Python
+__pycache__/
+venv/
+
+# Local data stores — large, machine-specific, never committed
+art_rag.db
+art_rag.db-shm
+art_rag.db-wal
+chroma_store/
+documents/
+images/
