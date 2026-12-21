@@ -315,4 +315,12 @@ The table below is generated — do not edit it by hand. Run `node docs/tools/up
 
 | Date | Change |
 |---|---|
-| 2026-12-21 | Created. Boxes, edges and issues verified against the source; issue register seeded with ISS-001 to ISS-007. Interactive page added alongside it. |
+| 2026-12-21 | Created. Boxes, edges and issues verified against the source; issue register seeded with ISS-001 to ISS-007. Interactive page added alongside it. Git history stamped into both documents. |
+
+**Published link:** none yet. Publishing as a private Claude artifact was not available in this session (it needs a claude.ai login; this one uses a gateway credential). Open the page locally instead:
+
+```
+cd docs && python -m http.server 8000
+```
+
+then browse to `http://127.0.0.1:8000/system-map.html`. Serving over HTTP is needed because the page loads D3 from a CDN; opening the file directly works too, but some browsers block that.
