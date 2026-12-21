@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Art RAG — system map</title>
+</head>
+<body>
+<p>Map data only. Rendering lands in the next step of the plan.</p>
+
+<script type="application/json" id="map-data">
+{
+  "meta": {
+    "describesCommit": "e335f36 (local docs commit) + uncommitted working tree",
+    "historyRef": "origin/main",
+    "generatedBy": "docs/tools/update-map-history.js"
+  },
+  "columns": [
+    { "id": "startup",    "label": "Startup and entry points" },
+    { "id": "inputs",     "label": "Inputs" },
+    { "id": "screens",    "label": "Main screens" },
+    { "id": "actions",    "label": "Actions" },
+    { "id": "background", "label": "Background work" },
+    { "id": "ops",        "label": "Operations and release" },
+    { "id": "data",       "label": "Data and outside services" }
+  ],
+  "boxes": [
+    { "id": "entry-run-bat", "column": "startup", "label": "run.bat", "files": ["run.bat"], "summary": "Windows launcher. Checks Python is on PATH, creates ./venv if missing, upgrades pip, then installs eight packages one at a time by trying to import each. Finally runs `venv\\Scripts\\python.exe art_rag.py` with no arguments." },
+    { "id": "entry-mcp-gui-bat", "column": "startup", "label": "art_rag_mcp_gui.bat", "files": ["art_rag_mcp_gui.bat"], "summary": "Second launcher. Runs `art_rag.py gui --mcp-port 8765`, which starts the GUI and an MCP HTTP server inside the same process. Assumes ./venv already exists — it never creates it." },
+    { "id": "cli-main", "column": "startup", "label": "main() / build_arg_parser()", "files": ["art_rag.py"], "summary": "Command-line entry at art_rag.py:7226. Dispatches six subcommands: mcp (delegates to art_rag_mcp.main), gui or none (launch_gui, optionally starting the MCP server in a background thread first), and ingest / query / chat / agent." },
+    { "id": "config-store", "column": "startup", "label": "Settings file and schema", "files": ["art_rag_config.json", "art_rag.py"], "summary": "load_config() at art_rag.py:376 reads art_rag_config.json; save_config() at :395 writes it back. SETTINGS_SCHEMA at :334 declares every key with its type and default. Holds no credentials — hosts, model names, timeouts and concurrency only." },
+
+    { "id": "ingest-pipeline", "column": "inputs", "label": "Ingestion pipeline", "files": ["art_rag.py"], "summary": "ingest_file() at art_rag.py:1864 takes a file or raw text, extracts its text, splits it into chunks, embeds each chunk and stores both the chunk rows and the vectors." },
+    { "id": "autotag", "column": "inputs", "label": "Auto-tagging", "files": ["art_rag.py"], "summary": "autotag_chunk() at :870 and autotag_document() at :902 ask a local vision/LLM model to label a chunk or a whole document with artist, period and movement metadata." },
+    { "id": "vision-analysis", "column": "inputs", "label": "Artwork image analysis", "files": ["art_rag.py"], "summary": "analyze_artwork_vision() at art_rag.py:2022 sends an image to the configured Ollama vision model and returns a text description. Single-image path at :6748, batch path at :6408." },
+    { "id": "web-ingest", "column": "inputs", "label": "Web ingest", "files": ["art_rag.py"], "summary": "Fetches a list of URLs and feeds the results through the same ingestion pipeline. Exposed over MCP as web_ingest (art_rag_mcp.py:600)." },
+
+    { "id": "gui-shell", "column": "screens", "label": "GUI shell", "files": ["art_rag.py"], "summary": "launch_gui() at art_rag.py:3786 builds the CustomTkinter window and registers seven tabs at :3881-3887. Owns the worker-thread and queue plumbing every tab uses." },
+    { "id": "tab-documents", "column": "screens", "label": "Documents tab", "files": ["art_rag.py"], "summary": "_build_documents_tab at art_rag.py:3930. Pick files, choose granularity and whether to auto-tag, then _start_ingestion (:6628) hands the work to a worker thread." },
+    { "id": "tab-library", "column": "screens", "label": "Library tab", "files": ["art_rag.py"], "summary": "_build_library_tab at art_rag.py:4043. Lists ingested sources from SQLite via list_ingested_sources (:4133) with sorting." },
+    { "id": "tab-analysis", "column": "screens", "label": "Artwork Analysis tab", "files": ["art_rag.py"], "summary": "_build_analysis_tab at art_rag.py:4314, split into a single-image path (:4329) and a batch path (:4424). Both call analyze_artwork_vision from worker threads." },
+    { "id": "tab-chat", "column": "screens", "label": "Chat tab", "files": ["art_rag.py"], "summary": "_build_recherche_tab at art_rag.py:4537. Streams answers through process_chat_turn (:3738), the same entry point the `chat` CLI subcommand uses." },
+    { "id": "tab-websearch", "column": "screens", "label": "Web Search tab", "files": ["art_rag.py"], "summary": "_build_websearch_tab at art_rag.py:5218. Queries external search and museum APIs from the GUI and offers the results for ingestion." },
+    { "id": "tab-agent", "column": "screens", "label": "Agent tab", "files": ["art_rag.py"], "summary": "_build_agent_tab at art_rag.py:5689. _run_agent_investigate_worker (:5830) calls agent_investigate (:5842) and shows the retrieved context without writing anything." },
+    { "id": "tab-settings", "column": "screens", "label": "Settings tab", "files": ["art_rag.py"], "summary": "_build_settings_tab at art_rag.py:6071. _settings_save (:6175) calls save_config() (:6192) to persist the edited values to art_rag_config.json." },
+
+    { "id": "search-engine", "column": "actions", "label": "Retrieval", "files": ["art_rag.py"], "summary": "search_chunks() at art_rag.py:2640 embeds the question and queries ChromaDB, with an optional metadata filter. agent_investigate (:3551) reuses it across several rewritten queries." },
+    { "id": "chat-engine", "column": "actions", "label": "Answer generation", "files": ["art_rag.py"], "summary": "chat_llm() at art_rag.py:3247 sends the conversation plus retrieved context to the configured backend and streams tokens back. process_chat_turn (:3738) chains retrieval and generation." },
+    { "id": "image-prompt", "column": "actions", "label": "Image prompt writer", "files": ["art_rag.py"], "summary": "generate_image_prompt() at art_rag.py:3663 turns a conversation into an image-generation prompt, with a thinking-mode iteration loop." },
+    { "id": "external-apis", "column": "actions", "label": "External web APIs", "files": ["art_rag.py"], "summary": "Outbound HTTP to Wikipedia (:2160), the Met Museum (:2187, :3003), the Art Institute of Chicago (:2232, :3122), Wikimedia Commons (:2351) and DuckDuckGo search (:2299). All are read-only GETs." },
+
+    { "id": "threading-queues", "column": "background", "label": "Worker threads and queues", "files": ["art_rag.py"], "summary": "Long jobs run on daemon threads and report progress back through a queue drained by the Tkinter main loop, so the window stays responsive during ingestion or batch analysis." },
+    { "id": "mcp-server", "column": "background", "label": "MCP server", "files": ["art_rag_mcp.py"], "summary": "build_server() at art_rag_mcp.py:736 registers 18 tools in three sets: read tools (:726), chat tools (:731) and write tools (:732). Write tools are registered unless read-only mode is on." },
+    { "id": "mcp-stdio", "column": "background", "label": "MCP stdio transport", "files": ["art_rag_mcp.py"], "summary": "serve_stdio() at art_rag_mcp.py:805. Duplicates stdout onto fd 2 so that stray print() calls cannot corrupt the JSON-RPC stream, then serves over the pipe." },
+    { "id": "mcp-http", "column": "background", "label": "MCP HTTP transport", "files": ["art_rag_mcp.py"], "summary": "serve_http() at art_rag_mcp.py:777 runs uvicorn on 127.0.0.1:8765 by default. Optional Bearer-token middleware (_BearerAuth, :762) is installed only when ART_RAG_MCP_TOKEN is set." },
+
+    { "id": "requirements-txt", "column": "ops", "label": "requirements.txt", "files": ["requirements.txt"], "summary": "A 26-byte file naming two packages. It is not what run.bat installs and it is not what the code imports — see ISS-001 and ISS-002." },
+    { "id": "scratch-templates", "column": "ops", "label": "templates/ scratch scripts", "files": ["templates/search_final.py", "templates/download_popart.py"], "summary": "Twenty-four one-off scripts and their JSON output, dated 14 November. They explore pop-art image URLs; nothing in the application imports them." },
+    { "id": "map-itself", "column": "ops", "label": "This map", "files": ["docs/SYSTEM_MAP.md", "docs/system-map.html", "docs/tools/update-map-history.js"], "summary": "The reference document, the interactive page and the script that checks them against each other and stamps git history. Run `node docs/tools/update-map-history.js --check-only` after any change." },
+
+    { "id": "sqlite-store", "column": "data", "label": "SQLite database", "files": ["art_rag.py", "art_rag.db"], "summary": "init_sqlite() at art_rag.py:974 opens art_rag.db in WAL mode and creates chunks, ingested_files, conversations and conversation_messages. DB_PATH is set at :259." },
+    { "id": "chroma-store", "column": "data", "label": "ChromaDB vector store", "files": ["art_rag.py", "chroma_store"], "summary": "init_chroma() at art_rag.py:1343 opens the persistent collection named in CHROMA_COLLECTION. CHROMA_DIR is set at :260. ChromaDB is optional — if the import fails the app raises a clear error rather than degrading silently." },
+    { "id": "ollama-backend", "column": "data", "label": "Ollama backend", "files": ["art_rag.py"], "summary": "Default LLM, embedding, vision and auto-tag backend. Talks to OLLAMA_HOST (default http://localhost:11434) over HTTP." },
+    { "id": "lmstudio-backend", "column": "data", "label": "LM Studio backend", "files": ["art_rag.py"], "summary": "Alternative backend selected by LLM_BACKEND=lmstudio. Uses the OpenAI-compatible API at LMSTUDIO_HOST (default http://localhost:1234)." },
+    { "id": "document-store", "column": "data", "label": "documents/ and images/", "files": ["documents", "images"], "summary": "Local folders holding source documents and artwork images. Both are machine-specific and git-ignored." }
+  ],
+  "edges": [
+    { "from": "entry-run-bat", "to": "gui-shell", "type": "launch" },
+    { "from": "entry-mcp-gui-bat", "to": "gui-shell", "type": "launch" },
+    { "from": "entry-mcp-gui-bat", "to": "mcp-http", "type": "launch" },
+    { "from": "cli-main", "to": "gui-shell", "type": "call" },
+    { "from": "cli-main", "to": "mcp-server", "type": "call" },
+
+    { "from": "gui-shell", "to": "tab-documents", "type": "contains" },
+    { "from": "gui-shell", "to": "tab-library", "type": "contains" },
+    { "from": "gui-shell", "to": "tab-analysis", "type": "contains" },
+    { "from": "gui-shell", "to": "tab-chat", "type": "contains" },
+    { "from": "gui-shell", "to": "tab-websearch", "type": "contains" },
+    { "from": "gui-shell", "to": "tab-agent", "type": "contains" },
+    { "from": "gui-shell", "to": "tab-settings", "type": "contains" },
+
+    { "from": "tab-documents", "to": "ingest-pipeline", "type": "call" },
+    { "from": "tab-analysis", "to": "vision-analysis", "type": "call" },
+    { "from": "tab-chat", "to": "chat-engine", "type": "call" },
+    { "from": "tab-agent", "to": "search-engine", "type": "call" },
+    { "from": "tab-websearch", "to": "external-apis", "type": "call" },
+    { "from": "tab-settings", "to": "config-store", "type": "write" },
+
+    { "from": "ingest-pipeline", "to": "autotag", "type": "call" },
+    { "from": "ingest-pipeline", "to": "sqlite-store", "type": "write" },
+    { "from": "ingest-pipeline", "to": "chroma-store", "type": "write" },
+    { "from": "autotag", "to": "ollama-backend", "type": "call" },
+    { "from": "vision-analysis", "to": "ollama-backend", "type": "call" },
+
+    { "from": "search-engine", "to": "chroma-store", "type": "read" },
+    { "from": "chat-engine", "to": "ollama-backend", "type": "call" },
+    { "from": "chat-engine", "to": "lmstudio-backend", "type": "call" },
+    { "from": "image-prompt", "to": "ollama-backend", "type": "call" },
+    { "from": "external-apis", "to": "web-ingest", "type": "call" },
+
+    { "from": "mcp-server", "to": "search-engine", "type": "call" },
+    { "from": "mcp-server", "to": "ingest-pipeline", "type": "call" },
+    { "from": "mcp-server", "to": "chat-engine", "type": "call" },
+    { "from": "mcp-stdio", "to": "mcp-server", "type": "contains" },
+    { "from": "mcp-http", "to": "mcp-server", "type": "contains" },
+
+    { "from": "config-store", "to": "ollama-backend", "type": "configures" },
+    { "from": "config-store", "to": "lmstudio-backend", "type": "configures" },
+    { "from": "requirements-txt", "to": "entry-run-bat", "type": "documents" }
+  ],
+  "issues": [
+    { "id": "ISS-001", "severity": "high", "description": "requirements.txt lists two packages but the application imports at least nine third-party ones (chromadb, pypdf, requests, customtkinter, numpy, ddgs, mcp, trafilatura, uvicorn, starlette, anyio). Anyone who installs from requirements.txt alone gets a broken environment. art_rag.py:55 even documents a different install command than the file itself.", "location": "requirements.txt:1", "status": "open", "reproduced": false, "fixedCommit": null },
+    { "id": "ISS-002", "severity": "low", "description": "google-cloud-vision is declared in requirements.txt but never imported anywhere. No `import google` or `from google` appears in either source file; vision analysis goes through the local Ollama model instead. The dependency is dead weight and misleads readers about which vision backend is used.", "location": "requirements.txt:1", "status": "open", "reproduced": false, "fixedCommit": null },
+    { "id": "ISS-003", "severity": "high", "description": "The MCP HTTP server exposes four write tools (rag_ingest_text, rag_ingest_file, web_ingest, art_ingest_analysis) by default, and installs no auth middleware unless ART_RAG_MCP_TOKEN is set. Any local process can then POST to http://127.0.0.1:8765/mcp and write to the database and vector store. Binding to 127.0.0.1 limits this to the same machine, but it does not limit it to the GUI.", "location": "art_rag_mcp.py:789", "status": "open", "reproduced": false, "fixedCommit": null },
+    { "id": "ISS-004", "severity": "medium", "description": "run.bat has diverged from the pushed copy on origin/main by exactly one line: the local file installs the `mcp` package at line 71, the pushed file does not. A fresh clone that runs the repository's run.bat will install seven of eight dependencies and fail at import time when the MCP server is started.", "location": "run.bat:71", "status": "open", "reproduced": true, "fixedCommit": null },
+    { "id": "ISS-005", "severity": "medium", "description": "Five files that the application needs have never been pushed to GitHub: art_rag_mcp.py, art_rag_config.json, requirements.txt, art_rag_mcp_gui.bat and templates/. The pushed art_rag.py is 4,947 lines against 7,267 locally, so the public copy is missing the MCP server, the settings schema and roughly a third of the GUI. The repository does not describe the software that runs.", "location": "art_rag_mcp.py:1", "status": "open", "reproduced": true, "fixedCommit": null },
+    { "id": "ISS-006", "severity": "low", "description": "templates/ holds 24 one-off exploration scripts and their JSON output, all dated 14 November. Nothing in the application imports them and there is no runner, so they read as part of the codebase while being dead. They are also the only place a reader would look for example API usage.", "location": "templates/search_final.py:1", "status": "open", "reproduced": false, "fixedCommit": null },
+    { "id": "ISS-007", "severity": "low", "description": "_BearerAuth compares the request token with `!=`, which short-circuits on the first differing byte and leaks the token's correct prefix through response timing. Only relevant when ART_RAG_MCP_TOKEN is set. Use hmac.compare_digest.", "location": "art_rag_mcp.py:770", "status": "open", "reproduced": false, "fixedCommit": null }
+  ]
+}
+</script>
+</body>
+</html>
