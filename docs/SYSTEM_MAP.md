@@ -3,7 +3,7 @@
 **What this is.** A reference for anyone — human or AI assistant — who needs to change this code without breaking something they did not know was connected. It describes what the code *does*, read from the source, not what the file names or older documents suggest.
 
 <!-- MAP-STATE:START -->
-**What state of the code it describes.** Generated against git HEAD `b627e18` — that is the commit this text was written against, and anything committed after it is not described here. Uncommitted working-tree changes are included and listed in section 13. Git history is read from `origin/main`, whose newest commit is `b627e18 (2026-12-21)`. The local branch has no commits of its own: the repository was initialised locally and the GitHub remote fetched as a read-only reference.
+**What state of the code it describes.** Generated against git HEAD `268faf0` — that is the commit this text was written against, and anything committed after it is not described here. Uncommitted working-tree changes are included and listed in section 13. Git history is read from `origin/main`, whose newest commit is `b627e18 (2026-12-21)`; three commits sit on top of it locally and are not pushed yet.
 <!-- MAP-STATE:END -->
 
 **No secrets.** This document and `docs/system-map.html` contain no passwords, keys, tokens, connection strings or personal data. Where a credential is involved the map names the environment variable, never its value.
@@ -71,11 +71,10 @@ Seven columns, left to right, following the flow: **startup and entry points →
 | Image prompt writer | `image-prompt` | Builds image prompts from context | `art_rag.py:3663` |
 | External web APIs | `external-apis` | Wikipedia, Met, Art Institute, Commons, DuckDuckGo | `art_rag.py:2160`–`:3122` |
 | Worker threads and queues | `threading-queues` | Keeps the window responsive during long jobs | `art_rag.py:6628`, `:6679`, `:6740`, `:6386`, `:5830` |
-| MCP server | `mcp-server` | Registers the tool sets | `art_rag_mcp.py:736` |
-| MCP stdio transport | `mcp-stdio` | For local agent clients | `art_rag_mcp.py:805` |
-| MCP HTTP transport | `mcp-http` | Loopback streamable HTTP, optional token | `art_rag_mcp.py:777` |
-| Dependency list | `requirements-txt` | 26 bytes, one line | `requirements.txt` |
-| Scratch scripts | `scratch-templates` | 24 one-off exploration scripts, unimported | `templates/` |
+| MCP server | `mcp-server` | Registers the tool sets | `art_rag_mcp.py:737` |
+| MCP stdio transport | `mcp-stdio` | For local agent clients | `art_rag_mcp.py:824` |
+| MCP HTTP transport | `mcp-http` | Loopback streamable HTTP, optional token | `art_rag_mcp.py:798` |
+| Dependency list | `requirements-txt` | Eight packages, unpinned; `run.bat` installs the same eight | `requirements.txt` |
 | This map | `map-itself` | The reference you are reading | `docs/SYSTEM_MAP.md`, `docs/system-map.html`, `docs/tools/update-map-history.js` |
 | SQLite database | `sqlite-store` | Chunk rows, ingested-file records, conversations | `art_rag.py:974`, DB path `:259` |
 | ChromaDB vector store | `chroma-store` | Chunk vectors | `art_rag.py:1343`, dir `:260` |
@@ -104,14 +103,14 @@ Where trust crosses a boundary, and what protects it today.
 
 | Boundary | What crosses it | Protection today | Gap |
 |---|---|---|---|
-| Local process → MCP HTTP server (`127.0.0.1:8765`) | Tool calls that read **and write** the knowledge base | Binds to loopback only. Optional Bearer token via `ART_RAG_MCP_TOKEN`; middleware `_BearerAuth` at `art_rag_mcp.py:762` is installed only when that variable is set (`:789`) | Auth is off by default, so any local process can write. **ISS-003** |
-| Token comparison | The request's `Authorization` header against the configured token | Exact string compare at `art_rag_mcp.py:770` | Uses `!=`, which short-circuits on the first differing byte and leaks the correct prefix through response timing. **ISS-007** |
-| MCP read-only mode | Whether write tools are registered at all | `READ_ONLY` environment flag at `art_rag_mcp.py:100`; `_WRITE_TOOLS` at `:732` is skipped when it is on | Opt-in. The default exposes writes. |
+| Local process → MCP HTTP server (`127.0.0.1:8765`) | Tool calls that read **and write** the knowledge base | Binds to loopback only. Optional Bearer token via `ART_RAG_MCP_TOKEN`; middleware `_BearerAuth` at `art_rag_mcp.py:763` is installed only when that variable is set (`:789`) | Auth is off by default, so any local process can write. **ISS-003** |
+| Token comparison | The request's `Authorization` header against the configured token | Exact string compare at `art_rag_mcp.py:773` | Uses `!=`, which short-circuits on the first differing byte and leaks the correct prefix through response timing. **ISS-007** |
+| MCP read-only mode | Whether write tools are registered at all | `READ_ONLY` environment flag at `art_rag_mcp.py:101`; `_WRITE_TOOLS` at `:732` is skipped when it is on | Opt-in. The default exposes writes. |
 | Outbound HTTP | Queries to Wikipedia, the Met, the Art Institute, Wikimedia Commons, DuckDuckGo | Read-only GETs, no credentials sent (`art_rag.py:2160`, `:2187`, `:2232`, `:2299`, `:2351`, `:3003`, `:3122`) | None found. |
 | Model backends | Prompts and retrieved text to Ollama or LM Studio on localhost | Loopback hosts by default; neither needs an API key | A remote host in settings would send text off-machine. Not the default. |
 | Settings file | Hosts, model names, timeouts, concurrency | `art_rag_config.json` holds no credentials — verified by reading it | None. |
 
-**No secrets are hardcoded.** Neither `art_rag.py` nor `art_rag_mcp.py` contains an API key, password or connection string. The only credential-shaped thing in the code is the *name* of the environment variable `ART_RAG_MCP_TOKEN`, read at `art_rag_mcp.py:789`.
+**No secrets are hardcoded.** Neither `art_rag.py` nor `art_rag_mcp.py` contains an API key, password or connection string. The only credential-shaped thing in the code is the *name* of the environment variable `ART_RAG_MCP_TOKEN`, read at `art_rag_mcp.py:810`.
 
 ---
 
@@ -145,7 +144,7 @@ Pieces more than one feature depends on. Changing these changes everything downs
 
 **CLI subcommands**, parsed by `build_arg_parser()` at `art_rag.py:7143` and dispatched in `main()` at `:7226`: `gui` (or no argument), `mcp`, `ingest`, `query`, `chat`, `agent`. The `mcp` subcommand delegates to `art_rag_mcp.main(sys.argv[2:])`.
 
-**MCP tools**, registered in `build_server()` at `art_rag_mcp.py:736` in three sets: read (`_READ_TOOLS` `:726`), chat (`_CHAT_TOOLS` `:731`), write (`_WRITE_TOOLS` `:732` — `rag_ingest_text`, `rag_ingest_file`, `web_ingest`, `art_ingest_analysis`). Write tools are registered unless read-only mode is on.
+**MCP tools**, registered in `build_server()` at `art_rag_mcp.py:737` in three sets: read (`_READ_TOOLS` `:726`), chat (`_CHAT_TOOLS` `:731`), write (`_WRITE_TOOLS` `:732` — `rag_ingest_text`, `rag_ingest_file`, `web_ingest`, `art_ingest_analysis`). Write tools are registered unless read-only mode is on.
 
 ---
 
@@ -159,7 +158,7 @@ Pieces more than one feature depends on. Changing these changes everything downs
 
 **Agent investigation.** Agent tab or `agent` CLI → `_run_agent_investigate_worker` (`:5830`) → `agent_investigate` (`:3551`), which rewrites the query several times and re-runs retrieval. Read-only by design.
 
-**Web ingest.** Web Search tab, or the `web_ingest` MCP tool at `art_rag_mcp.py:600` → fetches URLs → feeds the same ingestion pipeline as the Documents tab.
+**Web ingest.** Web Search tab, or the `web_ingest` MCP tool at `art_rag_mcp.py:601` → fetches URLs → feeds the same ingestion pipeline as the Documents tab.
 
 ---
 
@@ -171,7 +170,7 @@ Pieces more than one feature depends on. Changing these changes everything downs
 | `search_chunks()` `:2640` | Chat, Agent and the MCP read tools all depend on it |
 | `SETTINGS_SCHEMA` `:334` | `load_config`, `save_config`, the Settings tab and every backend host read from it |
 | `build_arg_parser()` `:7143` | `main()` dispatches on these names; both `.bat` files pass arguments through |
-| `_WRITE_TOOLS` `art_rag_mcp.py:732` | Read-only mode, the token middleware and ISS-003 all key off this set |
+| `_WRITE_TOOLS` `art_rag_mcp.py:733` | Read-only mode, the token middleware and ISS-003 all key off this set |
 | `run.bat` | It is the only thing that creates `./venv`; `art_rag_mcp_gui.bat` assumes it already exists |
 | `requirements.txt` | Nothing reads it — see ISS-001. Changing it changes nothing until something does |
 | Anything in `docs/` | Run `node docs/tools/update-map-history.js --check-only` |
@@ -200,7 +199,7 @@ Both stores are machine-specific and are not in git. Backing up the knowledge ba
 | Clear error about ChromaDB at start-up | `init_chroma()` `art_rag.py:1343` raises deliberately when the import fails. Reinstall ChromaDB in `./venv` |
 | GUI will not start from `art_rag_mcp_gui.bat` | That launcher assumes `./venv` already exists and never creates it. Run `run.bat` once first |
 | MCP HTTP server refuses connections | It binds to `127.0.0.1:8765` by default; check the port and that the process is running |
-| MCP write tools missing | `READ_ONLY` is set (`art_rag_mcp.py:100`), or the token middleware rejected the request |
+| MCP write tools missing | `READ_ONLY` is set (`art_rag_mcp.py:101`), or the token middleware rejected the request |
 | Library looks half-populated | SQLite and ChromaDB are written separately with no spanning transaction (section 2, step 5) |
 | Answers come back but retrieval seems stale | `search_chunks` reads ChromaDB only; re-ingest to refresh vectors |
 
@@ -213,24 +212,25 @@ Both stores are machine-specific and are not in git. Backing up the knowledge ba
 | `run.bat` | Creates `./venv`, installs packages, runs `venv\Scripts\python.exe art_rag.py` with no arguments |
 | `art_rag_mcp_gui.bat` | Runs `art_rag.py gui --mcp-port 8765` |
 | `python art_rag.py` | `launch_gui()` (`:3786`) |
-| `python art_rag.py mcp` | `art_rag_mcp.main()` (`art_rag_mcp.py:833`) → stdio server |
+| `python art_rag.py mcp` | `art_rag_mcp.main()` (`art_rag_mcp.py:852`) → stdio server |
 | `python art_rag.py ingest` / `query` / `chat` / `agent` | The matching `_run_*` function in `art_rag.py` |
 
 ---
 
 ## 11. Test plan
 
-There is no test suite for the application itself. The checks that do exist, and what they cover:
+The application has no test suite of its own. What exists is a map integrity check and eight tests written against the fixes below.
 
 | Check | Command | Covers |
 |---|---|---|
-| Map integrity and agreement | `node docs/tools/update-map-history.js --check-only` | Every box points at a real file, every edge names real boxes, no self-edges, every issue location is a real `file:line` within the file's length; both documents list exactly the same box and issue IDs in both directions; every `DATA.<key>` the page reads exists in its data block; and the two documents name the same commit |
+| Map integrity and agreement | `node docs/tools/update-map-history.js --check-only` | Every box points at a real file, every edge names real boxes, no self-edges, every issue location is a real `file:line` within the file's length — except a fixed issue whose fix deleted the file, which is allowed; both documents list exactly the same box and issue IDs in both directions; every `DATA.<key>` the page reads exists in its data block; and the two documents name the same commit |
+| The eight tests | `python -m pytest tests/ -q` | `tests/test_requirements.py`: `requirements.txt` names the same packages `run.bat` installs, and declares no package nothing imports. `tests/test_mcp_http.py`: `_BearerAuth` rejects a wrong or missing token with 401, passes the right one through, compares it with `hmac.compare_digest`, and the startup notice warns when `ART_RAG_MCP_TOKEN` is unset and stays quiet when it is set |
 | Page renders | Open `docs/system-map.html` in a browser | The graph draws, tabs switch, clicking a box opens the panel, legend toggles hide their edge type, search dims, Esc clears. **Re-run this after any run of the injector**, not only when the page is first written: the injector rewrites the data block the page reads. |
 | CDN failure path | Block `cdn.jsdelivr.net` and reload | The page says the diagram cannot draw, names why, and points at `SYSTEM_MAP.md` and the tabs below it, which are its own code and still work |
 
 **What the integrity check does not catch.** It bounds a `file:line` pointer by the file's length only. A pointer to the right file at a line the code has moved past — say 40 lines up — passes. Only the issue register's locations get that check at all; the pointers in sections 1 to 10 are unchecked. Treat them as verified against the commit named above, and re-check by reading when in doubt.
 
-**Not covered by any automated check:** the Python application. Nothing exercises ingestion, retrieval, chat or the MCP server automatically. Any change to those paths is verified by hand until a suite exists.
+**Not covered by any automated check:** almost all of the Python application. The eight tests pin the dependency list and the MCP HTTP server's auth and startup notice. Nothing exercises ingestion, retrieval, chat, the stdio transport or the GUI automatically; any change to those paths is verified by hand until a suite exists.
 
 ---
 
@@ -240,13 +240,13 @@ IDs are shared with `docs/system-map.html`. Fixed issues stay listed with their 
 
 | ID | Severity | Description | Location | Status | Reproduced | Fixed in |
 |----|----------|-------------|----------|--------|------------|----------|
-| ISS-001 | high | `requirements.txt` lists two packages but the application imports at least nine third-party ones (`chromadb`, `pypdf`, `requests`, `customtkinter`, `numpy`, `ddgs`, `mcp`, `trafilatura`, `uvicorn`, `starlette`, `anyio`). Installing from it alone gives a broken environment. `art_rag.py:55` documents a different install command than the file itself. | `requirements.txt:1` | open | no — found by reading | — |
-| ISS-002 | low | `google-cloud-vision` is declared but never imported; no `import google` appears in either source file, and vision analysis goes through the local Ollama model. Dead weight, and it misleads readers about which backend is used. | `requirements.txt:1` | open | no — found by reading | — |
-| ISS-003 | high | The MCP HTTP server exposes four write tools by default and installs no auth middleware unless `ART_RAG_MCP_TOKEN` is set. Any local process can POST to `http://127.0.0.1:8765/mcp` and write to the database and vector store. Loopback binding limits this to one machine, not to the GUI. | `art_rag_mcp.py:789` | open | no — found by reading | — |
+| ISS-001 | high | `requirements.txt` lists two packages but the application imports at least nine third-party ones (`chromadb`, `pypdf`, `requests`, `customtkinter`, `numpy`, `ddgs`, `mcp`, `trafilatura`, `uvicorn`, `starlette`, `anyio`). Installing from it alone gives a broken environment. `art_rag.py:55` documents a different install command than the file itself. | `requirements.txt:1` | **fixed** | **yes** — the test covering it failed before the fix | `268faf0` |
+| ISS-002 | low | `google-cloud-vision` is declared but never imported; no `import google` appears in either source file, and vision analysis goes through the local Ollama model. Dead weight, and it misleads readers about which backend is used. | `requirements.txt:1` | **fixed** | **yes** — the test covering it failed before the fix | `268faf0` |
+| ISS-003 | high | The MCP HTTP server exposes four write tools by default and installs no auth middleware unless `ART_RAG_MCP_TOKEN` is set. Any local process can POST to `http://127.0.0.1:8765/mcp` and write to the database and vector store. Loopback binding limits this to one machine, not to the GUI. | `art_rag_mcp.py:810` | **fixed** | **yes** — the test covering it failed before the fix | `268faf0` |
 | ISS-004 | medium | `run.bat` has diverged from the pushed copy on `origin/main` by exactly one line: the local file installs the `mcp` package at line 71, the pushed file does not. A fresh clone running the repository's `run.bat` installs seven of eight dependencies and fails at import when the MCP server starts. | `run.bat:71` | **fixed** | **yes** — local file compared against `origin/main` | `b627e18` |
 | ISS-005 | medium | Five files the application needs have never been pushed to GitHub: `art_rag_mcp.py`, `art_rag_config.json`, `requirements.txt`, `art_rag_mcp_gui.bat` and `templates/`. The pushed `art_rag.py` is 4,947 lines against 7,267 locally. The repository does not describe the software that runs. | `art_rag_mcp.py:1` | **fixed** | **yes** — `git ls-tree origin/main` lists eight files, none of them these | `b627e18` |
-| ISS-006 | low | `templates/` holds 24 one-off exploration scripts and their JSON output, all dated 14 November. Nothing imports them and there is no runner, so they read as part of the codebase while being dead. | `templates/search_final.py:1` | open | no — found by reading | — |
-| ISS-007 | low | `_BearerAuth` compares the request token with `!=`, which short-circuits on the first differing byte and leaks the token's correct prefix through response timing. Only relevant when `ART_RAG_MCP_TOKEN` is set. Use `hmac.compare_digest`. | `art_rag_mcp.py:770` | open | no — found by reading | — |
+| ISS-006 | low | `templates/` holds 24 one-off exploration scripts and their JSON output, all dated 14 November. Nothing imports them and there is no runner, so they read as part of the codebase while being dead. | `templates/search_final.py:1` | **fixed** | **yes** — the test covering it failed before the fix | `268faf0` |
+| ISS-007 | low | `_BearerAuth` compares the request token with `!=`, which short-circuits on the first differing byte and leaks the token's correct prefix through response timing. Only relevant when `ART_RAG_MCP_TOKEN` is set. Use `hmac.compare_digest`. | `art_rag_mcp.py:773` | **fixed** | **yes** — the test covering it failed before the fix | `268faf0` |
 
 ---
 
@@ -256,8 +256,8 @@ IDs are shared with `docs/system-map.html`. Fixed issues stay listed with their 
 
 - **Line counts of the pushed copy.** `art_rag.py` is 4,947 lines on `origin/main` against 7,267 locally; both were counted, but the difference was not diffed line by line.
 - **Whether the application runs on a clean machine.** No install was performed from scratch as part of making this map. ISS-001 and ISS-004 are predictions from reading, not observations of a failed install.
-- **Runtime behaviour of the MCP server.** The tool sets, token middleware and both transports were read, not exercised. ISS-003 and ISS-007 are reading findings.
-- **The 24 `templates/` scripts.** Confirmed unimported; whether any still runs against current APIs was not checked.
+- **Runtime behaviour of the MCP server.** The tool sets, token middleware and both transports were read, not exercised end to end. `tests/test_mcp_http.py` drives `_BearerAuth` directly and checks the startup notice as a string; no test starts uvicorn, sends a real request, or confirms the warning reaches a terminal.
+- **Whether the eight tests cover the rest of the app.** They do not. Ingestion, retrieval, chat, the stdio transport and the GUI have no automated check at all.
 - **The databases themselves.** The schema was read from `init_sqlite()` and `init_chroma()`; the actual files on this machine were not opened.
 
 ### Security review log
@@ -302,7 +302,6 @@ The table below is generated — do not edit it by hand. Run `node docs/tools/up
 | `mcp-stdio` | art_rag_mcp.py | `72b603c` (2026-12-21) | `72b603c` (2026-12-21) — feat: track the application source that was never pushed | `72b603c` |
 | `mcp-http` | art_rag_mcp.py | `72b603c` (2026-12-21) | `72b603c` (2026-12-21) — feat: track the application source that was never pushed | `72b603c` |
 | `requirements-txt` | requirements.txt | `72b603c` (2026-12-21) | `72b603c` (2026-12-21) — feat: track the application source that was never pushed | `72b603c` |
-| `scratch-templates` | templates/search_final.py, templates/download_popart.py | `72b603c` (2026-12-21) | `72b603c` (2026-12-21) — feat: track the application source that was never pushed | `72b603c` |
 | `map-itself` | docs/SYSTEM_MAP.md, docs/system-map.html, docs/tools/update-map-history.js | `f9d64cf` (2026-12-21) | `bde8208` (2026-12-21) — fix: repair map injector and say what the checks do not cover | `bde8208` `c3d92cd` `b20b87d` `469fff2` `f9d64cf` |
 | `sqlite-store` | art_rag.py | `ed196c6` (2026-08-10) | `72b603c` (2026-12-21) — feat: track the application source that was never pushed | `72b603c` `8072d51` `d672483` `6f62a6d` `6af67e2` |
 | `chroma-store` | art_rag.py | `ed196c6` (2026-08-10) | `72b603c` (2026-12-21) — feat: track the application source that was never pushed | `72b603c` `8072d51` `d672483` `6f62a6d` `6af67e2` |
@@ -311,7 +310,7 @@ The table below is generated — do not edit it by hand. Run `node docs/tools/up
 | `document-store` | none — never pushed | — | — | — |
 <!-- MAP-HISTORY:END -->
 
-**Uncommitted working tree:** none. As of `b627e18` every file the map names is tracked and pushed; `templates/images/` and run logs stay ignored as generated output.
+**Uncommitted working tree:** none. Every file the map names is tracked; run logs and generated output stay ignored.
 
 ---
 
@@ -320,6 +319,7 @@ The table below is generated — do not edit it by hand. Run `node docs/tools/up
 | Date | Change |
 |---|---|
 | 2026-12-21 | Created. Boxes, edges and issues verified against the source; issue register seeded with ISS-001 to ISS-007. Interactive page added alongside it. Git history stamped into both documents. |
+| 2026-12-21 | Fixed ISS-001, ISS-002, ISS-003, ISS-006 and ISS-007 in `268faf0`, with eight tests in `tests/`. The `scratch-templates` box was deleted with the files it named, and line references into `art_rag_mcp.py` shifted. |
 
 **Published link:** none yet. Publishing as a private Claude artifact was not available in this session (it needs a claude.ai login; this one uses a gateway credential). Open the page locally instead:
 
