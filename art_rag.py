@@ -2487,6 +2487,15 @@ def _artic_object_to_text(obj: dict) -> str:
     return "\n".join(lines)
 
 
+def _resolve_url_candidates(url: str) -> list:
+    """Liste d'URLs absolues à essayer pour récupérer une page. Les backends 'brave'/'yandex'
+    de ddgs renvoient des URLs relatives ("/go/v1/<token>") : on les résout contre les hôtes
+    connus des moteurs (premier qui répond wins dans fetch_web_content)."""
+    if "://" in url:
+        return [url]
+    return [base + url for base in ("https://search.brave.com", "https://yandex.com")]
+
+
 def fetch_web_content(result: dict, timeout: int = WEB_FETCH_TIMEOUT) -> dict:
     """
     Récupère le texte complet d'un résultat de recherche web, selon sa source :
@@ -2542,27 +2551,35 @@ def fetch_web_content(result: dict, timeout: int = WEB_FETCH_TIMEOUT) -> dict:
     if trafilatura is None:
         return {"_error": "Le module 'trafilatura' n'est pas installé : "
                            "pip install trafilatura --break-system-packages"}
-    try:
-        resp = requests.get(result["url"], headers={"User-Agent": WEB_USER_AGENT}, timeout=timeout)
-        resp.raise_for_status()
-    except requests.RequestException as e:
-        return {"_error": f"Échec de récupération de la page : {e}"}
+    candidates = _resolve_url_candidates(result["url"])
+    resp, fetched_url = None, result["url"]
+    last_err = None
+    for url in candidates:
+        try:
+            resp = requests.get(url, headers={"User-Agent": WEB_USER_AGENT}, timeout=timeout)
+            resp.raise_for_status()
+            fetched_url = url
+            break
+        except requests.RequestException as e:
+            last_err = e
+    if resp is None:
+        return {"_error": f"Échec de récupération de la page : {last_err}"}
 
     extracted = trafilatura.extract(
-        resp.text, url=result["url"], include_comments=False, include_tables=False, favor_recall=True,
+        resp.text, url=fetched_url, include_comments=False, include_tables=False, favor_recall=True,
     )
     if not extracted:
         return {"_error": "Aucun texte exploitable extrait de cette page (page trop dynamique, ou bloquée)."}
 
-    title = result.get("title") or result["url"]
+    title = result.get("title") or fetched_url
     try:
-        meta = trafilatura.extract_metadata(resp.text, default_url=result["url"])
+        meta = trafilatura.extract_metadata(resp.text, default_url=fetched_url)
         if meta and meta.title:
             title = meta.title
     except Exception:
         pass
 
-    return {"title": title, "text": extracted, "url": result["url"]}
+    return {"title": title, "text": extracted, "url": fetched_url}
 
 
 def ingest_web_result(result: dict, sqlite_conn: sqlite3.Connection, chroma_collection,
@@ -5491,7 +5508,7 @@ def launch_gui():
                         self.result_queue.put(("web_preview", f"[ERREUR] {content['_error']}"))
                     else:
                         print(f"[OK] {len(content['text'])} characters extracted")
-                        preview_text = f"{content['title']}\n{result['url']}\n\n{content['text'][:5000]}"
+                        preview_text = f"{content['title']}\n{content.get('url', result['url'])}\n\n{content['text'][:5000]}"
                         if len(content["text"]) > 5000:
                             preview_text += (
                                 "\n\n[...] (preview truncated to 5000 characters; the full text "
