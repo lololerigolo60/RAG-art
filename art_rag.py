@@ -52,8 +52,8 @@ Usage CLI :
         # manquants, demande une validation manuelle (indices) avant toute ingestion, puis répond.
 
 Dépendances :
-    pip install chromadb pypdf requests customtkinter --break-system-packages
-    (customtkinter n'est nécessaire que pour le mode GUI)
+    pip install -r requirements.txt
+    (ou double-clic sur run.bat, qui installe les mêmes paquets dans ./venv)
 
     Backend Ollama (par défaut) : Ollama doit tourner localement (ollama serve) avec
     les modèles :

@@ -106,6 +106,10 @@ function checkIntegrity(boxes, edges, issues) {
     }
     const abs = path.join(REPO_ROOT, m[1]);
     if (!fs.existsSync(abs)) {
+      // A fix that deleted the file leaves a location nothing resolves any more. That is
+      // the record of where the problem was, not a stale pointer — but only a fixed issue
+      // naming its commit may claim it.
+      if (issue.status === 'fixed' && issue.fixedCommit) continue;
       errors.push(`issue "${issue.id}" points at missing file "${m[1]}"`);
       continue;
     }

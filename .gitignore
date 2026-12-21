@@ -13,6 +13,5 @@ chroma_store/
 documents/
 images/
 
-# Generated exploration output — 7.4 MB of images and run logs, nothing imports them
-templates/images/
+# Run logs written next to the scripts that produced them
 *.log

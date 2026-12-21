@@ -53,6 +53,7 @@ import argparse
 import asyncio
 import collections
 import functools
+import hmac
 import json
 import os
 import re
@@ -767,11 +768,31 @@ class _BearerAuth:
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
             got = dict(scope["headers"]).get(b"authorization", b"").decode()
-            if got != f"Bearer {self.token}":
+            # compare_digest, pas != : ce dernier s'arrête au premier octet différent et
+            # laisse deviner le bon préfixe par le temps de réponse (ISS-007).
+            if not hmac.compare_digest(got.encode(), f"Bearer {self.token}".encode()):
                 from starlette.responses import PlainTextResponse
                 await PlainTextResponse("Unauthorized", status_code=401)(scope, receive, send)
                 return
         await self.app(scope, receive, send)
+
+
+def startup_notice(host: str, port: int, token: str) -> str:
+    """Bannière écrite sur stderr au démarrage du serveur HTTP.
+
+    Extraite de serve_http pour être testable : sans jeton, l'endpoint est ouvert à
+    tout processus local, et le dire avant que quelqu'un s'y fie (ISS-003).
+    """
+    mode = "lecture seule" if READ_ONLY else "lecture + écriture"
+    line = f"[MCP] Art RAG — http://{host}:{port}/mcp  ({mode}"
+    if token:
+        return line + ", jeton requis)"
+    return (
+        line + ", SANS JETON)\n"
+        "[MCP] Avertissement : ART_RAG_MCP_TOKEN n'est pas défini — tout processus de cette\n"
+        "machine peut joindre ce endpoint et écrire dans la base. Définissez cette variable\n"
+        "d'environnement pour exiger un jeton."
+    )
 
 
 def serve_http(host: str = "127.0.0.1", port: int = 8765, read_only: Optional[bool] = None):
@@ -789,9 +810,7 @@ def serve_http(host: str = "127.0.0.1", port: int = 8765, read_only: Optional[bo
     token = os.environ.get("ART_RAG_MCP_TOKEN", "")
     if token:
         app = _BearerAuth(app, token)
-    print(f"[MCP] Art RAG — http://{host}:{port}/mcp  "
-          f"({'lecture seule' if READ_ONLY else 'lecture + écriture'}"
-          f"{', jeton requis' if token else ''})", file=sys.stderr, flush=True)
+    print(startup_notice(host, port, token), file=sys.stderr, flush=True)
     uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="warning")).run()
 
 

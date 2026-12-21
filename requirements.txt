@@ -1,1 +1,8 @@
-google-cloud-vision pillow
+chromadb
+customtkinter
+ddgs
+mcp
+pillow
+pypdf
+requests
+trafilatura
