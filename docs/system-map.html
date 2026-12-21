@@ -1,0 +1,547 @@
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Art RAG system map</title>
+<meta name="claude:search" content="An interactive map of the Art RAG application: every screen, command, background service and outside dependency, with the connections between them. Click a box to see its files, its connections and its known issues. Three tabs list the open bugs and the security findings. It also works as a plain reference when the graph library cannot be reached.">
+
+<style>
+/* Layout: a fixed tool header, a full-bleed graph canvas, and a detail panel that
+   slides in over the right edge. Dark-first: the product is a dark desktop GUI. */
+:root {
+  color-scheme: dark;
+  --bg: #14161a;
+  --surface: #1c1f26;
+  --surface-2: #23272f;
+  --line: #333944;
+  --fg: #e6e8ec;
+  --fg-dim: #9aa3b0;
+  --accent: #d98a3a;
+  --ok: #4a9e6f;
+  --warn: #c9a227;
+  --crit: #cf5b4b;
+  --edge-launch: #d98a3a;
+  --edge-call: #5b8dd9;
+  --edge-contains: #7a8290;
+  --edge-write: #cf5b4b;
+  --edge-read: #4a9e6f;
+  --edge-configures: #a06fd0;
+  --edge-documents: #6b7280;
+  --font-display: "Space Grotesk", "Segoe UI", system-ui, sans-serif;
+  --font-body: Inter, "Segoe UI", system-ui, sans-serif;
+  --font-mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) {
+  color-scheme: light;
+  --bg: #f4f5f7; --surface: #ffffff; --surface-2: #eceef1; --line: #d3d7dd;
+  --fg: #1b1e24; --fg-dim: #5c6470; --accent: #a35d16;
+  --ok: #2f7d52; --warn: #8a6d0b; --crit: #b0392a;
+  --edge-launch: #a35d16; --edge-call: #2f5fa8; --edge-contains: #6b7280;
+  --edge-write: #b0392a; --edge-read: #2f7d52; --edge-configures: #6f42a8; --edge-documents: #767d88;
+} }
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f4f5f7; --surface: #ffffff; --surface-2: #eceef1; --line: #d3d7dd;
+  --fg: #1b1e24; --fg-dim: #5c6470; --accent: #a35d16;
+  --ok: #2f7d52; --warn: #8a6d0b; --crit: #b0392a;
+  --edge-launch: #a35d16; --edge-call: #2f5fa8; --edge-contains: #6b7280;
+  --edge-write: #b0392a; --edge-read: #2f7d52; --edge-configures: #6f42a8; --edge-documents: #767d88;
+}
+
+* { box-sizing: border-box; }
+body {
+  background: var(--bg); color: var(--fg);
+  font-family: var(--font-body); font-size: 14px; line-height: 1.5;
+  margin: 0;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+}
+h1, h2, h3 { font-family: var(--font-display); text-wrap: balance; margin: 0; }
+code, .mono { font-family: var(--font-mono); font-size: 0.9em; }
+
+header.bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 12px;
+  padding-block: 14px 12px; border-bottom: 1px solid var(--line);
+}
+header.bar h1 { font-size: 17px; font-weight: 600; letter-spacing: -0.01em; }
+header.bar .spacer { flex: 1 1 auto; min-width: 0; }
+input[type="search"] {
+  background: var(--surface-2); color: var(--fg); border: 1px solid var(--line);
+  border-radius: 6px; padding: 7px 10px; font: inherit; min-width: 0; width: 220px;
+}
+input[type="search"]:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+button {
+  background: var(--surface-2); color: var(--fg); border: 1px solid var(--line);
+  border-radius: 6px; padding: 7px 12px; font: inherit; cursor: pointer;
+}
+button:hover { border-color: var(--accent); }
+button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+
+nav.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); }
+nav.tabs button { border: none; border-bottom: 2px solid transparent; border-radius: 0; background: none; padding: 10px 14px; color: var(--fg-dim); }
+nav.tabs button[aria-selected="true"] { color: var(--fg); border-bottom-color: var(--accent); }
+nav.tabs .count { font-variant-numeric: tabular-nums; color: var(--fg-dim); margin-left: 6px; }
+
+main { display: block; }
+#canvas-wrap { position: relative; border: 1px solid var(--line); border-radius: 8px; margin-top: 12px; background: var(--surface); overflow: hidden; }
+svg#graph { display: block; width: 100%; height: 70vh; min-height: 420px; touch-action: none; cursor: grab; }
+svg#graph:active { cursor: grabbing; }
+
+.node rect { fill: var(--surface-2); stroke: var(--line); stroke-width: 1; rx: 6; }
+.node text { fill: var(--fg); font-size: 12px; font-family: var(--font-body); pointer-events: none; }
+.node .col-tag { fill: var(--fg-dim); font-size: 10px; letter-spacing: 0.06em; text-transform: uppercase; }
+.node.issue rect { stroke: var(--warn); stroke-width: 1.5; }
+.colhead text { fill: var(--fg-dim); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; font-family: var(--font-display); }
+
+.link { fill: none; stroke-width: 1.4; opacity: 0.75; marker-end: url(#arrow); }
+.link.t-launch { stroke: var(--edge-launch); }
+.link.t-call { stroke: var(--edge-call); }
+.link.t-contains { stroke: var(--edge-contains); }
+.link.t-write { stroke: var(--edge-write); }
+.link.t-read { stroke: var(--edge-read); }
+.link.t-configures { stroke: var(--edge-configures); }
+.link.t-documents { stroke: var(--edge-documents); }
+.link.hidden-type { display: none; }
+
+svg#graph.focusing .node:not(.hl) { opacity: 0.18; }
+svg#graph.focusing .link:not(.hl) { opacity: 0.06; }
+.node.searched-out { opacity: 0.15; }
+
+#legend { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+#legend button { display: inline-flex; align-items: center; gap: 7px; padding: 5px 10px; font-size: 12px; }
+#legend .swatch { width: 14px; height: 3px; border-radius: 2px; display: inline-block; }
+#legend button[aria-pressed="false"] { opacity: 0.45; }
+
+aside#panel {
+  position: fixed; top: 0; right: 0; bottom: 0; width: min(420px, 100%);
+  background: var(--surface); border-left: 1px solid var(--line);
+  padding: calc(16px + env(safe-area-inset-top, 0px)) max(16px, env(safe-area-inset-right, 0px)) 16px 16px;
+  overflow-y: auto; z-index: 20; box-shadow: -8px 0 24px rgba(0,0,0,0.35);
+}
+aside#panel[hidden] { display: none; }
+aside#panel h2 { font-size: 16px; margin-bottom: 4px; padding-right: 40px; }
+aside#panel section { margin-top: 18px; }
+aside#panel h3 { font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--fg-dim); margin-bottom: 6px; }
+aside#panel ul { margin: 0; padding-left: 18px; }
+aside#panel .close { position: absolute; top: 12px; right: 16px; }
+.kv { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; }
+.kv dt { color: var(--fg-dim); }
+.kv dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+
+.pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 11px; border: 1px solid var(--line); color: var(--fg-dim); }
+.pill.high, .pill.critical { border-color: var(--crit); color: var(--crit); }
+.pill.medium { border-color: var(--warn); color: var(--warn); }
+.pill.low { border-color: var(--line); }
+.pill.fixed { border-color: var(--ok); color: var(--ok); }
+
+table.issues { width: 100%; border-collapse: collapse; font-size: 13px; }
+table.issues th { text-align: left; color: var(--fg-dim); font-weight: 500; font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; padding: 8px 10px; border-bottom: 1px solid var(--line); }
+table.issues td { padding: 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+.table-scroll { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; margin-top: 12px; background: var(--surface); }
+a.boxlink { color: var(--accent); cursor: pointer; text-decoration: underline; }
+
+#fallback { padding: 32px 16px; text-align: center; }
+#fallback p { max-width: 52ch; margin-inline: auto; }
+
+@media (max-width: 640px) {
+  svg#graph { height: 58vh; }
+  input[type="search"] { width: 100%; flex: 1 1 100%; }
+}
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+
+<header class="bar">
+  <h1>Art RAG system map</h1>
+  <span class="spacer"></span>
+  <input type="search" id="search" placeholder="Search components…" aria-label="Search components">
+  <button id="fit" type="button">Fit to screen</button>
+</header>
+
+<nav class="tabs" role="tablist" aria-label="Map sections">
+  <button role="tab" id="tab-map" aria-selected="true" aria-controls="view-map">Map<span class="count" id="count-boxes"></span></button>
+  <button role="tab" id="tab-bugs" aria-selected="false" aria-controls="view-bugs">Bugs and known issues<span class="count" id="count-bugs"></span></button>
+  <button role="tab" id="tab-security" aria-selected="false" aria-controls="view-security">Security<span class="count" id="count-security"></span></button>
+</nav>
+
+<main>
+  <div id="view-map">
+    <div id="canvas-wrap"><svg id="graph" role="img" aria-label="Component graph"></svg></div>
+    <div id="legend" aria-label="Connection types"></div>
+  </div>
+  <div id="view-bugs" hidden></div>
+  <div id="view-security" hidden></div>
+</main>
+
+<aside id="panel" hidden aria-live="polite">
+  <button class="close" type="button" id="panel-close" aria-label="Close panel">✕</button>
+  <div id="panel-body"></div>
+</aside>
+
+<script type="application/json" id="map-data">
+{
+  "meta": {"describesCommit":"c3d92cd","historyRef":"origin/main","generatedBy":"docs/tools/update-map-history.js","nextReview":"2027-03-21"},
+  "columns": [
+    {"id":"startup","label":"Startup and entry points"},
+    {"id":"inputs","label":"Inputs"},
+    {"id":"screens","label":"Main screens"},
+    {"id":"actions","label":"Actions"},
+    {"id":"background","label":"Background work"},
+    {"id":"ops","label":"Operations and release"},
+    {"id":"data","label":"Data and outside services"}
+  ],
+  "boxes": [
+    {"id":"entry-run-bat","column":"startup","label":"run.bat","files":["run.bat"],"summary":"Windows launcher. Checks Python is on PATH, creates ./venv if missing, upgrades pip, then installs eight packages one at a time by trying to import each. Finally runs `venv\\Scripts\\python.exe art_rag.py` with no arguments.","history":{"added":{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"},"lastChanged":{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"},"recent":[{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"}]}},
+    {"id":"entry-mcp-gui-bat","column":"startup","label":"art_rag_mcp_gui.bat","files":["art_rag_mcp_gui.bat"],"summary":"Second launcher. Runs `art_rag.py gui --mcp-port 8765`, which starts the GUI and an MCP HTTP server inside the same process. Assumes ./venv already exists — it never creates it.","history":null},
+    {"id":"cli-main","column":"startup","label":"main() / build_arg_parser()","files":["art_rag.py"],"summary":"Command-line entry at art_rag.py:7226. Dispatches six subcommands: mcp (delegates to art_rag_mcp.main), gui or none (launch_gui, optionally starting the MCP server in a background thread first), and ingest / query / chat / agent.","history":{"added":{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"},"lastChanged":{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},"recent":[{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},{"sha":"d672483","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"6f62a6d","date":"2026-08-11","subject":"Add files via upload"},{"sha":"6af67e2","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"}]}},
+    {"id":"config-store","column":"startup","label":"Settings file and schema","files":["art_rag_config.json","art_rag.py"],"security":"Holds no credentials. Hosts, model names, timeouts and concurrency only — verified by reading the file.","summary":"load_config() at art_rag.py:376 reads art_rag_config.json; save_config() at :395 writes it back. SETTINGS_SCHEMA at :334 declares every key with its type and default.","history":{"added":{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"},"lastChanged":{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},"recent":[{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},{"sha":"d672483","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"6f62a6d","date":"2026-08-11","subject":"Add files via upload"},{"sha":"6af67e2","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"}]}},
+    {"id":"ingest-pipeline","column":"inputs","label":"Ingestion pipeline","files":["art_rag.py"],"summary":"ingest_file() at art_rag.py:1864 takes a file or raw text, extracts its text, splits it into chunks, embeds each chunk and stores both the chunk rows and the vectors.","history":{"added":{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"},"lastChanged":{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},"recent":[{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},{"sha":"d672483","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"6f62a6d","date":"2026-08-11","subject":"Add files via upload"},{"sha":"6af67e2","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"}]}},
+    {"id":"autotag","column":"inputs","label":"Auto-tagging","files":["art_rag.py"],"summary":"autotag_chunk() at :870 and autotag_document() at :902 ask a local model to label a chunk or a whole document with artist, period and movement metadata.","history":{"added":{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"},"lastChanged":{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},"recent":[{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},{"sha":"d672483","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"6f62a6d","date":"2026-08-11","subject":"Add files via upload"},{"sha":"6af67e2","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"}]}},
+    {"id":"vision-analysis","column":"inputs","label":"Artwork image analysis","files":["art_rag.py"],"summary":"analyze_artwork_vision() at art_rag.py:2022 sends an image to the configured Ollama vision model and returns a text description. Single-image path at :6748, batch path at :6408.","history":{"added":{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"},"lastChanged":{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},"recent":[{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},{"sha":"d672483","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"6f62a6d","date":"2026-08-11","subject":"Add files via upload"},{"sha":"6af67e2","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"}]}},
+    {"id":"web-ingest","column":"inputs","label":"Web ingest","files":["art_rag.py"],"summary":"Fetches a list of URLs and feeds the results through the same ingestion pipeline. Exposed over MCP as web_ingest (art_rag_mcp.py:600).","history":{"added":{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"},"lastChanged":{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},"recent":[{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},{"sha":"d672483","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"6f62a6d","date":"2026-08-11","subject":"Add files via upload"},{"sha":"6af67e2","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"}]}},
+    {"id":"gui-shell","column":"screens","label":"GUI shell","files":["art_rag.py"],"summary":"launch_gui() at art_rag.py:3786 builds the CustomTkinter window and registers seven tabs at :3881-3887. Owns the worker-thread and queue plumbing every tab uses.","history":{"added":{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"},"lastChanged":{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},"recent":[{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},{"sha":"d672483","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"6f62a6d","date":"2026-08-11","subject":"Add files via upload"},{"sha":"6af67e2","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"}]}},
+    {"id":"tab-documents","column":"screens","label":"Documents tab","files":["art_rag.py"],"summary":"_build_documents_tab at art_rag.py:3930. Pick files, choose granularity and whether to auto-tag, then _start_ingestion (:6628) hands the work to a worker thread.","history":{"added":{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"},"lastChanged":{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},"recent":[{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},{"sha":"d672483","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"6f62a6d","date":"2026-08-11","subject":"Add files via upload"},{"sha":"6af67e2","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"}]}},
+    {"id":"tab-library","column":"screens","label":"Library tab","files":["art_rag.py"],"summary":"_build_library_tab at art_rag.py:4043. Lists ingested sources from SQLite via list_ingested_sources (:4133) with sorting.","history":{"added":{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"},"lastChanged":{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},"recent":[{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},{"sha":"d672483","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"6f62a6d","date":"2026-08-11","subject":"Add files via upload"},{"sha":"6af67e2","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"}]}},
+    {"id":"tab-analysis","column":"screens","label":"Artwork Analysis tab","files":["art_rag.py"],"summary":"_build_analysis_tab at art_rag.py:4314, split into a single-image path (:4329) and a batch path (:4424). Both call analyze_artwork_vision from worker threads.","history":{"added":{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"},"lastChanged":{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},"recent":[{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},{"sha":"d672483","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"6f62a6d","date":"2026-08-11","subject":"Add files via upload"},{"sha":"6af67e2","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"}]}},
+    {"id":"tab-chat","column":"screens","label":"Chat tab","files":["art_rag.py"],"summary":"_build_recherche_tab at art_rag.py:4537. Streams answers through process_chat_turn (:3738), the same entry point the `chat` CLI subcommand uses.","history":{"added":{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"},"lastChanged":{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},"recent":[{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},{"sha":"d672483","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"6f62a6d","date":"2026-08-11","subject":"Add files via upload"},{"sha":"6af67e2","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"}]}},
+    {"id":"tab-websearch","column":"screens","label":"Web Search tab","files":["art_rag.py"],"summary":"_build_websearch_tab at art_rag.py:5218. Queries external search and museum APIs from the GUI and offers the results for ingestion.","history":{"added":{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"},"lastChanged":{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},"recent":[{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},{"sha":"d672483","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"6f62a6d","date":"2026-08-11","subject":"Add files via upload"},{"sha":"6af67e2","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"}]}},
+    {"id":"tab-agent","column":"screens","label":"Agent tab","files":["art_rag.py"],"summary":"_build_agent_tab at art_rag.py:5689. _run_agent_investigate_worker (:5830) calls agent_investigate (:5842) and shows the retrieved context without writing anything.","history":{"added":{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"},"lastChanged":{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},"recent":[{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},{"sha":"d672483","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"6f62a6d","date":"2026-08-11","subject":"Add files via upload"},{"sha":"6af67e2","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"}]}},
+    {"id":"tab-settings","column":"screens","label":"Settings tab","files":["art_rag.py"],"summary":"_build_settings_tab at art_rag.py:6071. _settings_save (:6175) calls save_config() (:6192) to persist the edited values to art_rag_config.json.","history":{"added":{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"},"lastChanged":{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},"recent":[{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},{"sha":"d672483","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"6f62a6d","date":"2026-08-11","subject":"Add files via upload"},{"sha":"6af67e2","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"}]}},
+    {"id":"search-engine","column":"actions","label":"Retrieval","files":["art_rag.py"],"summary":"search_chunks() at art_rag.py:2640 embeds the question and queries ChromaDB, with an optional metadata filter. agent_investigate (:3551) reuses it across several rewritten queries.","history":{"added":{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"},"lastChanged":{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},"recent":[{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},{"sha":"d672483","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"6f62a6d","date":"2026-08-11","subject":"Add files via upload"},{"sha":"6af67e2","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"}]}},
+    {"id":"chat-engine","column":"actions","label":"Answer generation","files":["art_rag.py"],"summary":"chat_llm() at art_rag.py:3247 sends the conversation plus retrieved context to the configured backend and streams tokens back. process_chat_turn (:3738) chains retrieval and generation.","history":{"added":{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"},"lastChanged":{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},"recent":[{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},{"sha":"d672483","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"6f62a6d","date":"2026-08-11","subject":"Add files via upload"},{"sha":"6af67e2","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"}]}},
+    {"id":"image-prompt","column":"actions","label":"Image prompt writer","files":["art_rag.py"],"summary":"generate_image_prompt() at art_rag.py:3663 turns a conversation into an image-generation prompt, with a thinking-mode iteration loop.","history":{"added":{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"},"lastChanged":{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},"recent":[{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},{"sha":"d672483","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"6f62a6d","date":"2026-08-11","subject":"Add files via upload"},{"sha":"6af67e2","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"}]}},
+    {"id":"external-apis","column":"actions","label":"External web APIs","files":["art_rag.py"],"security":"All outbound calls are read-only GETs. No credential is sent; no user data leaves the machine beyond the query itself.","summary":"Outbound HTTP to Wikipedia (:2160), the Met Museum (:2187, :3003), the Art Institute of Chicago (:2232, :3122), Wikimedia Commons (:2351) and DuckDuckGo search (:2299).","history":{"added":{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"},"lastChanged":{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},"recent":[{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},{"sha":"d672483","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"6f62a6d","date":"2026-08-11","subject":"Add files via upload"},{"sha":"6af67e2","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"}]}},
+    {"id":"threading-queues","column":"background","label":"Worker threads and queues","files":["art_rag.py"],"summary":"Long jobs run on daemon threads and report progress back through a queue drained by the Tkinter main loop, so the window stays responsive during ingestion or batch analysis.","history":{"added":{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"},"lastChanged":{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},"recent":[{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},{"sha":"d672483","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"6f62a6d","date":"2026-08-11","subject":"Add files via upload"},{"sha":"6af67e2","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"}]}},
+    {"id":"mcp-server","column":"background","label":"MCP server","files":["art_rag_mcp.py"],"security":"Trust boundary. Any process that can reach it can read and write the knowledge base.","summary":"build_server() at art_rag_mcp.py:736 registers 18 tools in three sets: read tools (:726), chat tools (:731) and write tools (:732). Write tools are registered unless read-only mode is on.","history":null},
+    {"id":"mcp-stdio","column":"background","label":"MCP stdio transport","files":["art_rag_mcp.py"],"summary":"serve_stdio() at art_rag_mcp.py:805. Duplicates stdout onto fd 2 so that stray print() calls cannot corrupt the JSON-RPC stream, then serves over the pipe.","history":null},
+    {"id":"mcp-http","column":"background","label":"MCP HTTP transport","files":["art_rag_mcp.py"],"security":"Binds to 127.0.0.1 by default. Auth is off unless ART_RAG_MCP_TOKEN is set — see ISS-003.","summary":"serve_http() at art_rag_mcp.py:777 runs uvicorn on 127.0.0.1:8765 by default. Optional Bearer-token middleware (_BearerAuth, :762) is installed only when ART_RAG_MCP_TOKEN is set.","history":null},
+    {"id":"requirements-txt","column":"ops","label":"requirements.txt","files":["requirements.txt"],"summary":"A 26-byte file naming two packages. It is not what run.bat installs and it is not what the code imports — see ISS-001 and ISS-002.","history":null},
+    {"id":"scratch-templates","column":"ops","label":"templates/ scratch scripts","files":["templates/search_final.py","templates/download_popart.py"],"summary":"Twenty-four one-off scripts and their JSON output, dated 14 November. They explore pop-art image URLs; nothing in the application imports them.","history":null},
+    {"id":"map-itself","column":"ops","label":"This map","files":["docs/SYSTEM_MAP.md","docs/system-map.html","docs/tools/update-map-history.js"],"summary":"The reference document, this page and the script that checks them against each other and stamps git history. Run `node docs/tools/update-map-history.js --check-only` after any change.","history":null},
+    {"id":"sqlite-store","column":"data","label":"SQLite database","files":["art_rag.py","art_rag.db"],"summary":"init_sqlite() at art_rag.py:974 opens art_rag.db in WAL mode and creates chunks, ingested_files, conversations and conversation_messages. DB_PATH is set at :259.","history":{"added":{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"},"lastChanged":{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},"recent":[{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},{"sha":"d672483","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"6f62a6d","date":"2026-08-11","subject":"Add files via upload"},{"sha":"6af67e2","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"}]}},
+    {"id":"chroma-store","column":"data","label":"ChromaDB vector store","files":["art_rag.py","chroma_store"],"summary":"init_chroma() at art_rag.py:1343 opens the persistent collection named in CHROMA_COLLECTION. CHROMA_DIR is set at :260. If the import fails the app raises a clear error rather than degrading silently.","history":{"added":{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"},"lastChanged":{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},"recent":[{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},{"sha":"d672483","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"6f62a6d","date":"2026-08-11","subject":"Add files via upload"},{"sha":"6af67e2","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"}]}},
+    {"id":"ollama-backend","column":"data","label":"Ollama backend","files":["art_rag.py"],"summary":"Default LLM, embedding, vision and auto-tag backend. Talks to OLLAMA_HOST (default http://localhost:11434) over HTTP.","history":{"added":{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"},"lastChanged":{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},"recent":[{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},{"sha":"d672483","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"6f62a6d","date":"2026-08-11","subject":"Add files via upload"},{"sha":"6af67e2","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"}]}},
+    {"id":"lmstudio-backend","column":"data","label":"LM Studio backend","files":["art_rag.py"],"summary":"Alternative backend selected by LLM_BACKEND=lmstudio. Uses the OpenAI-compatible API at LMSTUDIO_HOST (default http://localhost:1234).","history":{"added":{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"},"lastChanged":{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},"recent":[{"sha":"8072d51","date":"2026-08-11","subject":"Add files via upload"},{"sha":"d672483","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"6f62a6d","date":"2026-08-11","subject":"Add files via upload"},{"sha":"6af67e2","date":"2026-08-11","subject":"Delete art_rag.py"},{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"}]}},
+    {"id":"document-store","column":"data","label":"documents/ and images/","files":["documents","images"],"summary":"Local folders holding source documents and artwork images. Both are machine-specific and git-ignored.","history":null}
+  ],
+  "edges": [
+    {"from":"entry-run-bat","to":"gui-shell","type":"launch"},
+    {"from":"entry-mcp-gui-bat","to":"gui-shell","type":"launch"},
+    {"from":"entry-mcp-gui-bat","to":"mcp-http","type":"launch"},
+    {"from":"cli-main","to":"gui-shell","type":"call"},
+    {"from":"cli-main","to":"mcp-server","type":"call"},
+    {"from":"gui-shell","to":"tab-documents","type":"contains"},
+    {"from":"gui-shell","to":"tab-library","type":"contains"},
+    {"from":"gui-shell","to":"tab-analysis","type":"contains"},
+    {"from":"gui-shell","to":"tab-chat","type":"contains"},
+    {"from":"gui-shell","to":"tab-websearch","type":"contains"},
+    {"from":"gui-shell","to":"tab-agent","type":"contains"},
+    {"from":"gui-shell","to":"tab-settings","type":"contains"},
+    {"from":"tab-documents","to":"ingest-pipeline","type":"call"},
+    {"from":"tab-analysis","to":"vision-analysis","type":"call"},
+    {"from":"tab-chat","to":"chat-engine","type":"call"},
+    {"from":"tab-agent","to":"search-engine","type":"call"},
+    {"from":"tab-websearch","to":"external-apis","type":"call"},
+    {"from":"tab-settings","to":"config-store","type":"write"},
+    {"from":"ingest-pipeline","to":"autotag","type":"call"},
+    {"from":"ingest-pipeline","to":"sqlite-store","type":"write"},
+    {"from":"ingest-pipeline","to":"chroma-store","type":"write"},
+    {"from":"autotag","to":"ollama-backend","type":"call"},
+    {"from":"vision-analysis","to":"ollama-backend","type":"call"},
+    {"from":"search-engine","to":"chroma-store","type":"read"},
+    {"from":"chat-engine","to":"ollama-backend","type":"call"},
+    {"from":"chat-engine","to":"lmstudio-backend","type":"call"},
+    {"from":"image-prompt","to":"ollama-backend","type":"call"},
+    {"from":"external-apis","to":"web-ingest","type":"call"},
+    {"from":"mcp-server","to":"search-engine","type":"call"},
+    {"from":"mcp-server","to":"ingest-pipeline","type":"call"},
+    {"from":"mcp-server","to":"chat-engine","type":"call"},
+    {"from":"mcp-stdio","to":"mcp-server","type":"contains"},
+    {"from":"mcp-http","to":"mcp-server","type":"contains"},
+    {"from":"config-store","to":"ollama-backend","type":"configures"},
+    {"from":"config-store","to":"lmstudio-backend","type":"configures"},
+    {"from":"requirements-txt","to":"entry-run-bat","type":"documents"}
+  ],
+  "issues": [
+    {"id":"ISS-001","severity":"high","description":"requirements.txt lists two packages but the application imports at least nine third-party ones (chromadb, pypdf, requests, customtkinter, numpy, ddgs, mcp, trafilatura, uvicorn, starlette, anyio). Anyone who installs from requirements.txt alone gets a broken environment. art_rag.py:55 even documents a different install command than the file itself.","location":"requirements.txt:1","status":"open","reproduced":false,"fixedCommit":null},
+    {"id":"ISS-002","severity":"low","description":"google-cloud-vision is declared in requirements.txt but never imported anywhere. No `import google` or `from google` appears in either source file; vision analysis goes through the local Ollama model instead. The dependency is dead weight and misleads readers about which vision backend is used.","location":"requirements.txt:1","status":"open","reproduced":false,"fixedCommit":null},
+    {"id":"ISS-003","severity":"high","description":"The MCP HTTP server exposes four write tools (rag_ingest_text, rag_ingest_file, web_ingest, art_ingest_analysis) by default, and installs no auth middleware unless ART_RAG_MCP_TOKEN is set. Any local process can then POST to http://127.0.0.1:8765/mcp and write to the database and vector store. Binding to 127.0.0.1 limits this to the same machine, but it does not limit it to the GUI.","location":"art_rag_mcp.py:789","status":"open","reproduced":false,"fixedCommit":null},
+    {"id":"ISS-004","severity":"medium","description":"run.bat has diverged from the pushed copy on origin/main by exactly one line: the local file installs the `mcp` package at line 71, the pushed file does not. A fresh clone that runs the repository's run.bat will install seven of eight dependencies and fail at import time when the MCP server is started.","location":"run.bat:71","status":"open","reproduced":true,"fixedCommit":null},
+    {"id":"ISS-005","severity":"medium","description":"Five files that the application needs have never been pushed to GitHub: art_rag_mcp.py, art_rag_config.json, requirements.txt, art_rag_mcp_gui.bat and templates/. The pushed art_rag.py is 4,947 lines against 7,267 locally, so the public copy is missing the MCP server, the settings schema and roughly a third of the GUI. The repository does not describe the software that runs.","location":"art_rag_mcp.py:1","status":"open","reproduced":true,"fixedCommit":null},
+    {"id":"ISS-006","severity":"low","description":"templates/ holds 24 one-off exploration scripts and their JSON output, all dated 14 November. Nothing in the application imports them and there is no runner, so they read as part of the codebase while being dead. They are also the only place a reader would look for example API usage.","location":"templates/search_final.py:1","status":"open","reproduced":false,"fixedCommit":null},
+    {"id":"ISS-007","severity":"low","description":"_BearerAuth compares the request token with `!=`, which short-circuits on the first differing byte and leaks the token's correct prefix through response timing. Only relevant when ART_RAG_MCP_TOKEN is set. Use hmac.compare_digest.","location":"art_rag_mcp.py:770","status":"open","reproduced":false,"fixedCommit":null}
+  ],
+  "securityLog": [
+    {"date":"2026-12-21","reviewer":"Map builder, reading the code","note":"First pass. Read art_rag_config.json and both source files for hardcoded credentials; found none. Recorded ISS-003 and ISS-007."}
+  ]
+}
+</script>
+
+<script src="https://cdn.jsdelivr.net/npm/d3@7.9.0/dist/d3.min.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  var DATA = JSON.parse(document.getElementById("map-data").textContent);
+  var BOXES = DATA.boxes, EDGES = DATA.edges, ISSUES = DATA.issues;
+  var COLS = DATA.columns;
+
+  // --- issue -> box mapping is derived from the file each issue points at ---
+  function issuesForFile(file) {
+    return ISSUES.filter(function (i) { return i.location.split(":")[0] === file; });
+  }
+  function boxesWithIssues() {
+    var set = {};
+    BOXES.forEach(function (b) {
+      if ((b.files || []).some(function (f) { return issuesForFile(f).length > 0; })) set[b.id] = true;
+    });
+    return set;
+  }
+  var ISSUE_BOXES = boxesWithIssues();
+
+  // --- counts ---
+  var openBugs = ISSUES.filter(function (i) { return i.status !== "fixed"; });
+  var SEC_IDS = ["ISS-003", "ISS-007"];
+  document.getElementById("count-boxes").textContent = BOXES.length;
+  document.getElementById("count-bugs").textContent = openBugs.length;
+  document.getElementById("count-security").textContent =
+    ISSUES.filter(function (i) { return SEC_IDS.indexOf(i.id) >= 0 && i.status !== "fixed"; }).length;
+
+  // --- tabs ---
+  var TABS = [["tab-map", "view-map"], ["tab-bugs", "view-bugs"], ["tab-security", "view-security"]];
+  TABS.forEach(function (pair) {
+    document.getElementById(pair[0]).addEventListener("click", function () {
+      TABS.forEach(function (p) {
+        var on = p[0] === pair[0];
+        document.getElementById(p[0]).setAttribute("aria-selected", on ? "true" : "false");
+        document.getElementById(p[1]).hidden = !on;
+      });
+    });
+  });
+
+  // --- issue tables ---
+  function issueTable(list) {
+    if (!list.length) return "<p>No open issues of this kind.</p>";
+    var rows = list.map(function (i) {
+      var linked = BOXES.filter(function (b) { return (b.files || []).indexOf(i.location.split(":")[0]) >= 0; })
+        .map(function (b) { return '<a class="boxlink" data-box="' + b.id + '">' + b.label + "</a>"; }).join(", ");
+      return "<tr><td class='mono'>" + i.id + "</td>" +
+        "<td><span class='pill " + i.severity + "'>" + i.severity + "</span></td>" +
+        "<td>" + i.description + "</td>" +
+        "<td class='mono'>" + i.location + (linked ? "<br>" + linked : "") + "</td>" +
+        "<td><span class='pill " + i.status + "'>" + i.status + "</span></td>" +
+        "<td>" + (i.reproduced ? "yes" : "no") + "</td>" +
+        "<td class='mono'>" + (i.fixedCommit || "—") + "</td></tr>";
+    }).join("");
+    return "<div class='table-scroll'><table class='issues'><thead><tr>" +
+      ["ID", "Severity", "Description", "Location", "Status", "Reproduced", "Fixed in"]
+        .map(function (h) { return "<th>" + h + "</th>"; }).join("") +
+      "</tr></thead><tbody>" + rows + "</tbody></table></div>";
+  }
+
+  document.getElementById("view-bugs").innerHTML =
+    "<p style='margin-top:12px'>Every issue below points at a line in the code. " +
+    "\"Reproduced\" means it was run and observed; \"no\" means it was found by reading.</p>" +
+    issueTable(ISSUES);
+
+  document.getElementById("view-security").innerHTML =
+    "<h3 style='margin-top:16px'>Open security findings</h3>" +
+    issueTable(ISSUES.filter(function (i) { return SEC_IDS.indexOf(i.id) >= 0; })) +
+    "<h3 style='margin-top:24px'>Review log</h3><ul>" +
+    DATA.securityLog.map(function (r) {
+      return "<li><strong class='mono'>" + r.date + "</strong> — " + r.reviewer + ". " + r.note + "</li>";
+    }).join("") + "</ul>" +
+    "<p style='margin-top:16px'>Next review: <strong class='mono'>" + DATA.meta.nextReview + "</strong>. " +
+    "The map describes commit state as of " + DATA.meta.describesCommit + ".</p>";
+
+  // --- panel ---
+  var panel = document.getElementById("panel");
+  var selected = null;
+
+  function hasD3() { return typeof d3 !== "undefined"; }
+
+  function closePanel() {
+    panel.hidden = true;
+    selected = null;
+    if (!hasD3()) return;
+    d3.select("#graph").classed("focusing", false);
+    d3.selectAll(".node").classed("hl", false);
+    d3.selectAll(".link").classed("hl", false);
+  }
+
+  function openPanel(id) {
+    var b = BOXES.filter(function (x) { return x.id === id; })[0];
+    if (!b) return;
+    selected = id;
+
+    var out = EDGES.filter(function (e) { return e.from === id; });
+    var inc = EDGES.filter(function (e) { return e.to === id; });
+    var writes = out.filter(function (e) { return e.type === "write"; }).map(function (e) { return e.to; });
+    var reads = out.filter(function (e) { return e.type === "read"; }).map(function (e) { return e.to; });
+    var mine = (b.files || []).reduce(function (acc, f) { return acc.concat(issuesForFile(f)); }, []);
+
+    function list(ids) {
+      if (!ids.length) return "<p style='color:var(--fg-dim)'>None.</p>";
+      return "<ul>" + ids.map(function (x) {
+        var box = BOXES.filter(function (y) { return y.id === x; })[0];
+        return "<li><a class='boxlink' data-box='" + x + "'>" + (box ? box.label : x) + "</a></li>";
+      }).join("") + "</ul>";
+    }
+
+    var hist = b.history
+      ? "<dl class='kv'><dt>Added</dt><dd class='mono'>" + b.history.added.sha + " (" + b.history.added.date + ")</dd>" +
+        "<dt>Last changed</dt><dd class='mono'>" + b.history.lastChanged.sha + " (" + b.history.lastChanged.date + ")</dd>" +
+        "<dt>Recent commits</dt><dd class='mono'>" + (b.history.recent || []).map(function (c) { return c.sha; }).join(" ") + "</dd></dl>"
+      : "<p style='color:var(--fg-dim)'>Never pushed — none of this box's files exist on <code>origin/main</code>. Run <code>node docs/tools/update-map-history.js</code> to refresh.</p>";
+
+    document.getElementById("panel-body").innerHTML =
+      "<h2>" + b.label + "</h2><div class='mono' style='color:var(--fg-dim)'>" + b.id + "</div>" +
+      "<section><h3>Summary</h3><p>" + b.summary + "</p></section>" +
+      "<section><h3>Files</h3><ul>" + (b.files || []).map(function (f) { return "<li class='mono'>" + f + "</li>"; }).join("") + "</ul></section>" +
+      "<section><h3>Called by</h3>" + list(inc.map(function (e) { return e.from; })) + "</section>" +
+      "<section><h3>Connects to</h3>" + list(out.map(function (e) { return e.to; })) + "</section>" +
+      "<section><h3>Data written</h3>" + list(writes) + "</section>" +
+      "<section><h3>Data read</h3>" + list(reads) + "</section>" +
+      (b.security ? "<section><h3>Security notes</h3><p>" + b.security + "</p></section>" : "") +
+      "<section><h3>Known issues</h3>" + (mine.length
+        ? "<ul>" + mine.map(function (i) { return "<li><span class='pill " + i.severity + "'>" + i.severity + "</span> <strong class='mono'>" + i.id + "</strong> — " + i.description + "</li>"; }).join("") + "</ul>"
+        : "<p style='color:var(--fg-dim)'>None recorded.</p>") + "</section>" +
+      "<section><h3>Git history</h3>" + hist + "</section>";
+
+    panel.hidden = false;
+    if (!hasD3()) return;
+
+    var neighbours = {};
+    neighbours[id] = true;
+    EDGES.forEach(function (e) {
+      if (e.from === id) neighbours[e.to] = true;
+      if (e.to === id) neighbours[e.from] = true;
+    });
+    d3.select("#graph").classed("focusing", true);
+    d3.selectAll(".node").classed("hl", function () { return !!neighbours[this.getAttribute("data-id")]; });
+    d3.selectAll(".link").classed("hl", function () {
+      var d = this.__data__;
+      return d.from === id || d.to === id;
+    });
+  }
+
+  document.addEventListener("click", function (ev) {
+    var link = ev.target.closest("[data-box]");
+    if (link) { openPanel(link.getAttribute("data-box")); return; }
+    var node = ev.target.closest(".node");
+    if (node) { openPanel(node.getAttribute("data-id")); return; }
+    if (ev.target.id === "panel-close" || ev.target.closest("#panel-close")) closePanel();
+  });
+
+  document.addEventListener("keydown", function (ev) {
+    if (ev.key === "Escape") { closePanel(); var s = document.getElementById("search"); s.value = ""; applySearch(""); }
+  });
+
+  // --- graph ---
+  var NODE_W = 210, NODE_H = 54, GAP_Y = 16, GAP_X = 70;
+
+  function buildGraph() {
+    if (typeof d3 === "undefined") {
+      document.getElementById("canvas-wrap").innerHTML =
+        "<div id='fallback'><h2>The graph library did not load</h2>" +
+        "<p>This page draws its diagram with D3, loaded from a CDN. With no network the diagram cannot " +
+        "appear — serving the folder over HTTP does not help, because the library is not in this folder. " +
+        "Nothing else is lost: the tabs, search and issue register below are this page's own code and " +
+        "still work, and <code>docs/SYSTEM_MAP.md</code> holds the same boxes, edges and issues as text.</p></div>";
+      return;
+    }
+
+    var svg = d3.select("#graph");
+    var defs = svg.append("defs");
+    defs.append("marker").attr("id", "arrow").attr("viewBox", "0 0 8 8")
+      .attr("refX", 8).attr("refY", 4).attr("markerWidth", 6).attr("markerHeight", 6).attr("orient", "auto")
+      .append("path").attr("d", "M0,0 L8,4 L0,8 z").attr("fill", "var(--fg-dim)");
+
+    var root = svg.append("g");
+
+    var byCol = {};
+    BOXES.forEach(function (b) { (byCol[b.column] = byCol[b.column] || []).push(b); });
+
+    var pos = {};
+    COLS.forEach(function (c, ci) {
+      var col = byCol[c.id] || [];
+      col.forEach(function (b, ri) {
+        pos[b.id] = { x: ci * (NODE_W + GAP_X), y: ri * (NODE_H + GAP_Y) };
+      });
+    });
+
+    root.append("g").selectAll("text").data(COLS).enter().append("text")
+      .attr("class", "colhead")
+      .attr("x", function (d, i) { return i * (NODE_W + GAP_X); })
+      .attr("y", -14).text(function (d) { return d.label; });
+
+    root.append("g").selectAll("path").data(EDGES).enter().append("path")
+      .attr("class", function (d) { return "link t-" + d.type; })
+      .attr("d", function (d) {
+        var a = pos[d.from], b = pos[d.to];
+        if (!a || !b) return "";
+        var x1 = a.x + NODE_W, y1 = a.y + NODE_H / 2, x2 = b.x, y2 = b.y + NODE_H / 2;
+        if (b.x <= a.x) { x1 = a.x + NODE_W / 2; y1 = a.y + NODE_H; x2 = b.x + NODE_W / 2; y2 = b.y; }
+        var mx = (x1 + x2) / 2, my = (y1 + y2) / 2;
+        return "M" + x1 + "," + y1 + " C" + mx + "," + y1 + " " + mx + "," + y2 + " " + x2 + "," + y2;
+      });
+
+    var node = root.append("g").selectAll("g").data(BOXES).enter().append("g")
+      .attr("class", function (d) { return "node" + (ISSUE_BOXES[d.id] ? " issue" : ""); })
+      .attr("data-id", function (d) { return d.id; })
+      .attr("transform", function (d) { return "translate(" + pos[d.id].x + "," + pos[d.id].y + ")"; });
+
+    node.append("rect").attr("width", NODE_W).attr("height", NODE_H).attr("rx", 6);
+    node.append("text").attr("x", 12).attr("y", 22).text(function (d) { return d.label; });
+    node.append("text").attr("class", "col-tag").attr("x", 12).attr("y", 40)
+      .text(function (d) { return ISSUE_BOXES[d.id] ? "⚠ has open issues" : d.column; });
+
+    var zoom = d3.zoom().scaleExtent([0.2, 3]).on("zoom", function (ev) { root.attr("transform", ev.transform); });
+    svg.call(zoom);
+
+    window.__fit = function (instant) {
+      var el = document.getElementById("graph");
+      if (!el.clientWidth) return false;
+      var w = el.clientWidth, h = el.clientHeight;
+      var xs = BOXES.map(function (b) { return pos[b.id].x; });
+      var ys = BOXES.map(function (b) { return pos[b.id].y; });
+      var minX = Math.min.apply(null, xs) - GAP_X / 2, maxX = Math.max.apply(null, xs) + NODE_W + GAP_X / 2;
+      var minY = Math.min.apply(null, ys) - 40, maxY = Math.max.apply(null, ys) + NODE_H + 20;
+      var k = Math.min(2, 0.92 * Math.min(w / (maxX - minX), h / (maxY - minY)));
+      var t = d3.zoomIdentity.translate(w / 2 - k * (minX + maxX) / 2, h / 2 - k * (minY + maxY) / 2).scale(k);
+      if (instant) svg.call(zoom.transform, t); else svg.transition().duration(250).call(zoom.transform, t);
+      return true;
+    };
+    // Fit once layout has settled: a transition started during parsing races the
+    // viewport size and leaves the graph un-fitted on narrow screens.
+    if (!window.__fit(true)) window.addEventListener("load", function () { window.__fit(true); });
+    window.addEventListener("resize", function () { window.__fit(false); });
+
+    // legend: one toggle per edge type
+    var types = [];
+    EDGES.forEach(function (e) { if (types.indexOf(e.type) < 0) types.push(e.type); });
+    document.getElementById("legend").innerHTML = types.map(function (t) {
+      return "<button type='button' aria-pressed='true' data-type='" + t + "'>" +
+        "<span class='swatch' style='background:var(--edge-" + t + ")'></span>" + t + "</button>";
+    }).join("");
+    document.getElementById("legend").addEventListener("click", function (ev) {
+      var btn = ev.target.closest("button[data-type]");
+      if (!btn) return;
+      var on = btn.getAttribute("aria-pressed") === "true";
+      btn.setAttribute("aria-pressed", on ? "false" : "true");
+      d3.selectAll(".link.t-" + btn.getAttribute("data-type")).classed("hidden-type", on);
+    });
+  }
+
+  function applySearch(q) {
+    if (!hasD3()) return;
+    q = (q || "").trim().toLowerCase();
+    d3.selectAll(".node").classed("searched-out", function () {
+      if (!q) return false;
+      var d = d3.select(this).datum();
+      return (d.label + " " + d.id + " " + (d.files || []).join(" ")).toLowerCase().indexOf(q) < 0;
+    });
+  }
+
+  document.getElementById("search").addEventListener("input", function (ev) { applySearch(ev.target.value); });
+  document.getElementById("fit").addEventListener("click", function () { if (window.__fit) window.__fit(false); });
+
+  buildGraph();
+})();
+</script>
