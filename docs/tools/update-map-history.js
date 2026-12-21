@@ -162,6 +162,82 @@ function gitHistoryFor(relPath) {
 }
 
 // ---------------------------------------------------------------------------
+// History injection (default mode)
+// ---------------------------------------------------------------------------
+
+/**
+ * Stamp git history onto each box and write it into both documents.
+ *
+ * A box's history is the most recently changed of its files that exists on
+ * origin/main. Files with no history there are never pushed, and saying so beats
+ * showing a date that would imply they are tracked.
+ */
+function stampHistory(boxes) {
+  for (const box of boxes) {
+    let best = null;
+    for (const rel of box.files || []) {
+      const h = gitHistoryFor(rel);
+      if (h && (!best || h.lastChanged.date > best.lastChanged.date)) best = h;
+    }
+    // null means "not on origin/main", which the page renders as such.
+    box.history = best;
+  }
+}
+
+function writeHistoryIntoHtml(boxes, edges, issues) {
+  const html = fs.readFileSync(HTML_PATH, 'utf8');
+  const match = html.match(/(<script[^>]*id="map-data"[^>]*>)([\s\S]*?)(<\/script>)/);
+  if (!match) throw new Error('no <script id="map-data"> block in system-map.html');
+  // One record per line: the block stays hand-editable after injection.
+  const list = (arr) => '[\n' + arr.map((x) => '    ' + JSON.stringify(x)).join(',\n') + '\n  ]';
+  const meta = { describesCommit: gitHead(), historyRef: GIT_REF, generatedBy: 'docs/tools/update-map-history.js', nextReview: '2027-03-21' };
+  const body =
+    '{\n  "meta": ' + JSON.stringify(meta) + ',\n' +
+    '  "columns": ' + JSON.stringify(currentColumns(html)) + ',\n' +
+    '  "boxes": ' + list(boxes) + ',\n' +
+    '  "edges": ' + list(edges) + ',\n' +
+    '  "issues": ' + list(issues) + '\n}';
+  fs.writeFileSync(HTML_PATH, html.replace(match[0], match[1] + '\n' + body + '\n' + match[3]), 'utf8');
+}
+
+// Columns are layout data the script must not lose; read them back out of the
+// existing block rather than hardcoding a second copy.
+function currentColumns(html) {
+  const m = html.match(/<script[^>]*id="map-data"[^>]*>([\s\S]*?)<\/script>/);
+  return JSON.parse(m[1]).columns || [];
+}
+
+function gitHead() {
+  try {
+    return execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: REPO_ROOT, encoding: 'utf8' }).trim();
+  } catch (e) {
+    return null;
+  }
+}
+
+function writeHistoryIntoMd(boxes) {
+  const md = fs.readFileSync(MD_PATH, 'utf8');
+  if (!md.includes('<!-- MAP-HISTORY:START -->') || !md.includes('<!-- MAP-HISTORY:END -->')) {
+    throw new Error('SYSTEM_MAP.md is missing the MAP-HISTORY markers');
+  }
+  const rows = ['| Box | Files with history on `origin/main` | Added | Last changed | Recent commits |', '|---|---|---|---|---|'];
+  for (const box of boxes) {
+    if (box.history) {
+      const tracked = (box.files || []).filter((f) => gitHistoryFor(f)).join(', ');
+      rows.push(
+        `| \`${box.id}\` | ${tracked} | \`${box.history.added.sha}\` (${box.history.added.date}) | ` +
+          `\`${box.history.lastChanged.sha}\` (${box.history.lastChanged.date}) — ${box.history.lastChanged.subject} | ` +
+          box.history.recent.map((c) => `\`${c.sha}\``).join(' ') + ' |'
+      );
+    } else {
+      rows.push(`| \`${box.id}\` | none — never pushed | — | — | — |`);
+    }
+  }
+  const block = '<!-- MAP-HISTORY:START -->\n' + rows.join('\n') + '\n<!-- MAP-HISTORY:END -->';
+  fs.writeFileSync(MD_PATH, md.replace(/<!-- MAP-HISTORY:START -->[\s\S]*?<!-- MAP-HISTORY:END -->/, block), 'utf8');
+}
+
+// ---------------------------------------------------------------------------
 // CLI
 // ---------------------------------------------------------------------------
 
@@ -187,5 +263,17 @@ function runChecks() {
   return true;
 }
 
-const ok = runChecks();
+function runInject() {
+  const html = fs.readFileSync(HTML_PATH, 'utf8');
+  const m = html.match(/<script[^>]*id="map-data"[^>]*>([\s\S]*?)<\/script>/);
+  const data = JSON.parse(m[1]);
+  stampHistory(data.boxes || []);
+  writeHistoryIntoHtml(data.boxes, data.edges, data.issues);
+  writeHistoryIntoMd(data.boxes);
+  console.log(`Wrote history for ${(data.boxes || []).length} boxes into both documents (ref ${GIT_REF}).`);
+  return runChecks();
+}
+
+const checkOnly = process.argv.includes('--check-only');
+const ok = checkOnly ? runChecks() : runInject();
 process.exit(ok ? 0 : 1);

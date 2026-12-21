@@ -266,15 +266,46 @@ IDs are shared with `docs/system-map.html`. Fixed issues stay listed with their 
 
 ### Git history
 
-History is read from `origin/main`. The local branch has no commits of its own.
+History is read from `origin/main`. The local branch has no commits of its own. `origin/main` holds 15 commits, all between 2026-08-10 and 2026-08-11. Files present there: `LICENSE`, `README.md`, `art_rag.py`, `artra1.png`, `artrag2.png`, `artrag3.png`, `artrag4.png`, `run.bat`.
 
-| File | Added | Last changed on `origin/main` |
-|---|---|---|
-| `art_rag.py` | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) |
-| `run.bat` | `ed196c6` (2026-08-10) | `ed196c6` (2026-08-10) |
-| `README.md` | `0872c7e` (2026-08-10) | `584e42b` (2026-08-11) |
+The table below is generated — do not edit it by hand. Run `node docs/tools/update-map-history.js` to refresh it.
 
-`origin/main` holds 15 commits, all between 2026-08-10 and 2026-08-11. Files present there: `LICENSE`, `README.md`, `art_rag.py`, `artra1.png`, `artrag2.png`, `artrag3.png`, `artrag4.png`, `run.bat`.
+<!-- MAP-HISTORY:START -->
+| Box | Files with history on `origin/main` | Added | Last changed | Recent commits |
+|---|---|---|---|---|
+| `entry-run-bat` | run.bat | `ed196c6` (2026-08-10) | `ed196c6` (2026-08-10) — Add files via upload | `ed196c6` |
+| `entry-mcp-gui-bat` | none — never pushed | — | — | — |
+| `cli-main` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
+| `config-store` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
+| `ingest-pipeline` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
+| `autotag` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
+| `vision-analysis` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
+| `web-ingest` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
+| `gui-shell` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
+| `tab-documents` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
+| `tab-library` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
+| `tab-analysis` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
+| `tab-chat` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
+| `tab-websearch` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
+| `tab-agent` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
+| `tab-settings` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
+| `search-engine` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
+| `chat-engine` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
+| `image-prompt` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
+| `external-apis` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
+| `threading-queues` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
+| `mcp-server` | none — never pushed | — | — | — |
+| `mcp-stdio` | none — never pushed | — | — | — |
+| `mcp-http` | none — never pushed | — | — | — |
+| `requirements-txt` | none — never pushed | — | — | — |
+| `scratch-templates` | none — never pushed | — | — | — |
+| `map-itself` | none — never pushed | — | — | — |
+| `sqlite-store` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
+| `chroma-store` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
+| `ollama-backend` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
+| `lmstudio-backend` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
+| `document-store` | none — never pushed | — | — | — |
+<!-- MAP-HISTORY:END -->
 
 **Uncommitted working tree** (present locally, not in git): `art_rag.py`, `art_rag_config.json`, `art_rag_mcp.py`, `art_rag_mcp_gui.bat`, `requirements.txt`, `run.bat`, `templates/`. This is the state ISS-005 describes.
 
