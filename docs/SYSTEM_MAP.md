@@ -3,7 +3,7 @@
 **What this is.** A reference for anyone — human or AI assistant — who needs to change this code without breaking something they did not know was connected. It describes what the code *does*, read from the source, not what the file names or older documents suggest.
 
 <!-- MAP-STATE:START -->
-**What state of the code it describes.** Generated against git HEAD `c3d92cd` — that is the commit this text was written against, and anything committed after it is not described here. Uncommitted working-tree changes are included and listed in section 13. Git history is read from `origin/main`, whose newest commit is `584e42b (2026-08-11)`. The local branch has no commits of its own: the repository was initialised locally and the GitHub remote fetched as a read-only reference.
+**What state of the code it describes.** Generated against git HEAD `b627e18` — that is the commit this text was written against, and anything committed after it is not described here. Uncommitted working-tree changes are included and listed in section 13. Git history is read from `origin/main`, whose newest commit is `b627e18 (2026-12-21)`. The local branch has no commits of its own: the repository was initialised locally and the GitHub remote fetched as a read-only reference.
 <!-- MAP-STATE:END -->
 
 **No secrets.** This document and `docs/system-map.html` contain no passwords, keys, tokens, connection strings or personal data. Where a credential is involved the map names the environment variable, never its value.
@@ -243,8 +243,8 @@ IDs are shared with `docs/system-map.html`. Fixed issues stay listed with their 
 | ISS-001 | high | `requirements.txt` lists two packages but the application imports at least nine third-party ones (`chromadb`, `pypdf`, `requests`, `customtkinter`, `numpy`, `ddgs`, `mcp`, `trafilatura`, `uvicorn`, `starlette`, `anyio`). Installing from it alone gives a broken environment. `art_rag.py:55` documents a different install command than the file itself. | `requirements.txt:1` | open | no — found by reading | — |
 | ISS-002 | low | `google-cloud-vision` is declared but never imported; no `import google` appears in either source file, and vision analysis goes through the local Ollama model. Dead weight, and it misleads readers about which backend is used. | `requirements.txt:1` | open | no — found by reading | — |
 | ISS-003 | high | The MCP HTTP server exposes four write tools by default and installs no auth middleware unless `ART_RAG_MCP_TOKEN` is set. Any local process can POST to `http://127.0.0.1:8765/mcp` and write to the database and vector store. Loopback binding limits this to one machine, not to the GUI. | `art_rag_mcp.py:789` | open | no — found by reading | — |
-| ISS-004 | medium | `run.bat` has diverged from the pushed copy on `origin/main` by exactly one line: the local file installs the `mcp` package at line 71, the pushed file does not. A fresh clone running the repository's `run.bat` installs seven of eight dependencies and fails at import when the MCP server starts. | `run.bat:71` | open | **yes** — local file compared against `origin/main` | — |
-| ISS-005 | medium | Five files the application needs have never been pushed to GitHub: `art_rag_mcp.py`, `art_rag_config.json`, `requirements.txt`, `art_rag_mcp_gui.bat` and `templates/`. The pushed `art_rag.py` is 4,947 lines against 7,267 locally. The repository does not describe the software that runs. | `art_rag_mcp.py:1` | open | **yes** — `git ls-tree origin/main` lists eight files, none of them these | — |
+| ISS-004 | medium | `run.bat` has diverged from the pushed copy on `origin/main` by exactly one line: the local file installs the `mcp` package at line 71, the pushed file does not. A fresh clone running the repository's `run.bat` installs seven of eight dependencies and fails at import when the MCP server starts. | `run.bat:71` | **fixed** | **yes** — local file compared against `origin/main` | `b627e18` |
+| ISS-005 | medium | Five files the application needs have never been pushed to GitHub: `art_rag_mcp.py`, `art_rag_config.json`, `requirements.txt`, `art_rag_mcp_gui.bat` and `templates/`. The pushed `art_rag.py` is 4,947 lines against 7,267 locally. The repository does not describe the software that runs. | `art_rag_mcp.py:1` | **fixed** | **yes** — `git ls-tree origin/main` lists eight files, none of them these | `b627e18` |
 | ISS-006 | low | `templates/` holds 24 one-off exploration scripts and their JSON output, all dated 14 November. Nothing imports them and there is no runner, so they read as part of the codebase while being dead. | `templates/search_final.py:1` | open | no — found by reading | — |
 | ISS-007 | low | `_BearerAuth` compares the request token with `!=`, which short-circuits on the first differing byte and leaks the token's correct prefix through response timing. Only relevant when `ART_RAG_MCP_TOKEN` is set. Use `hmac.compare_digest`. | `art_rag_mcp.py:770` | open | no — found by reading | — |
 
@@ -277,41 +277,41 @@ The table below is generated — do not edit it by hand. Run `node docs/tools/up
 <!-- MAP-HISTORY:START -->
 | Box | Files with history on `origin/main` | Added | Last changed | Recent commits |
 |---|---|---|---|---|
-| `entry-run-bat` | run.bat | `ed196c6` (2026-08-10) | `ed196c6` (2026-08-10) — Add files via upload | `ed196c6` |
-| `entry-mcp-gui-bat` | none — never pushed | — | — | — |
-| `cli-main` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
-| `config-store` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
-| `ingest-pipeline` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
-| `autotag` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
-| `vision-analysis` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
-| `web-ingest` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
-| `gui-shell` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
-| `tab-documents` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
-| `tab-library` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
-| `tab-analysis` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
-| `tab-chat` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
-| `tab-websearch` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
-| `tab-agent` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
-| `tab-settings` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
-| `search-engine` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
-| `chat-engine` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
-| `image-prompt` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
-| `external-apis` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
-| `threading-queues` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
-| `mcp-server` | none — never pushed | — | — | — |
-| `mcp-stdio` | none — never pushed | — | — | — |
-| `mcp-http` | none — never pushed | — | — | — |
-| `requirements-txt` | none — never pushed | — | — | — |
-| `scratch-templates` | none — never pushed | — | — | — |
-| `map-itself` | none — never pushed | — | — | — |
-| `sqlite-store` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
-| `chroma-store` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
-| `ollama-backend` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
-| `lmstudio-backend` | art_rag.py | `ed196c6` (2026-08-10) | `8072d51` (2026-08-11) — Add files via upload | `8072d51` `d672483` `6f62a6d` `6af67e2` `ed196c6` |
+| `entry-run-bat` | run.bat | `ed196c6` (2026-08-10) | `72b603c` (2026-12-21) — feat: track the application source that was never pushed | `72b603c` `ed196c6` |
+| `entry-mcp-gui-bat` | art_rag_mcp_gui.bat | `72b603c` (2026-12-21) | `72b603c` (2026-12-21) — feat: track the application source that was never pushed | `72b603c` |
+| `cli-main` | art_rag.py | `ed196c6` (2026-08-10) | `72b603c` (2026-12-21) — feat: track the application source that was never pushed | `72b603c` `8072d51` `d672483` `6f62a6d` `6af67e2` |
+| `config-store` | art_rag_config.json, art_rag.py | `72b603c` (2026-12-21) | `72b603c` (2026-12-21) — feat: track the application source that was never pushed | `72b603c` |
+| `ingest-pipeline` | art_rag.py | `ed196c6` (2026-08-10) | `72b603c` (2026-12-21) — feat: track the application source that was never pushed | `72b603c` `8072d51` `d672483` `6f62a6d` `6af67e2` |
+| `autotag` | art_rag.py | `ed196c6` (2026-08-10) | `72b603c` (2026-12-21) — feat: track the application source that was never pushed | `72b603c` `8072d51` `d672483` `6f62a6d` `6af67e2` |
+| `vision-analysis` | art_rag.py | `ed196c6` (2026-08-10) | `72b603c` (2026-12-21) — feat: track the application source that was never pushed | `72b603c` `8072d51` `d672483` `6f62a6d` `6af67e2` |
+| `web-ingest` | art_rag.py | `ed196c6` (2026-08-10) | `72b603c` (2026-12-21) — feat: track the application source that was never pushed | `72b603c` `8072d51` `d672483` `6f62a6d` `6af67e2` |
+| `gui-shell` | art_rag.py | `ed196c6` (2026-08-10) | `72b603c` (2026-12-21) — feat: track the application source that was never pushed | `72b603c` `8072d51` `d672483` `6f62a6d` `6af67e2` |
+| `tab-documents` | art_rag.py | `ed196c6` (2026-08-10) | `72b603c` (2026-12-21) — feat: track the application source that was never pushed | `72b603c` `8072d51` `d672483` `6f62a6d` `6af67e2` |
+| `tab-library` | art_rag.py | `ed196c6` (2026-08-10) | `72b603c` (2026-12-21) — feat: track the application source that was never pushed | `72b603c` `8072d51` `d672483` `6f62a6d` `6af67e2` |
+| `tab-analysis` | art_rag.py | `ed196c6` (2026-08-10) | `72b603c` (2026-12-21) — feat: track the application source that was never pushed | `72b603c` `8072d51` `d672483` `6f62a6d` `6af67e2` |
+| `tab-chat` | art_rag.py | `ed196c6` (2026-08-10) | `72b603c` (2026-12-21) — feat: track the application source that was never pushed | `72b603c` `8072d51` `d672483` `6f62a6d` `6af67e2` |
+| `tab-websearch` | art_rag.py | `ed196c6` (2026-08-10) | `72b603c` (2026-12-21) — feat: track the application source that was never pushed | `72b603c` `8072d51` `d672483` `6f62a6d` `6af67e2` |
+| `tab-agent` | art_rag.py | `ed196c6` (2026-08-10) | `72b603c` (2026-12-21) — feat: track the application source that was never pushed | `72b603c` `8072d51` `d672483` `6f62a6d` `6af67e2` |
+| `tab-settings` | art_rag.py | `ed196c6` (2026-08-10) | `72b603c` (2026-12-21) — feat: track the application source that was never pushed | `72b603c` `8072d51` `d672483` `6f62a6d` `6af67e2` |
+| `search-engine` | art_rag.py | `ed196c6` (2026-08-10) | `72b603c` (2026-12-21) — feat: track the application source that was never pushed | `72b603c` `8072d51` `d672483` `6f62a6d` `6af67e2` |
+| `chat-engine` | art_rag.py | `ed196c6` (2026-08-10) | `72b603c` (2026-12-21) — feat: track the application source that was never pushed | `72b603c` `8072d51` `d672483` `6f62a6d` `6af67e2` |
+| `image-prompt` | art_rag.py | `ed196c6` (2026-08-10) | `72b603c` (2026-12-21) — feat: track the application source that was never pushed | `72b603c` `8072d51` `d672483` `6f62a6d` `6af67e2` |
+| `external-apis` | art_rag.py | `ed196c6` (2026-08-10) | `72b603c` (2026-12-21) — feat: track the application source that was never pushed | `72b603c` `8072d51` `d672483` `6f62a6d` `6af67e2` |
+| `threading-queues` | art_rag.py | `ed196c6` (2026-08-10) | `72b603c` (2026-12-21) — feat: track the application source that was never pushed | `72b603c` `8072d51` `d672483` `6f62a6d` `6af67e2` |
+| `mcp-server` | art_rag_mcp.py | `72b603c` (2026-12-21) | `72b603c` (2026-12-21) — feat: track the application source that was never pushed | `72b603c` |
+| `mcp-stdio` | art_rag_mcp.py | `72b603c` (2026-12-21) | `72b603c` (2026-12-21) — feat: track the application source that was never pushed | `72b603c` |
+| `mcp-http` | art_rag_mcp.py | `72b603c` (2026-12-21) | `72b603c` (2026-12-21) — feat: track the application source that was never pushed | `72b603c` |
+| `requirements-txt` | requirements.txt | `72b603c` (2026-12-21) | `72b603c` (2026-12-21) — feat: track the application source that was never pushed | `72b603c` |
+| `scratch-templates` | templates/search_final.py, templates/download_popart.py | `72b603c` (2026-12-21) | `72b603c` (2026-12-21) — feat: track the application source that was never pushed | `72b603c` |
+| `map-itself` | docs/SYSTEM_MAP.md, docs/system-map.html, docs/tools/update-map-history.js | `f9d64cf` (2026-12-21) | `bde8208` (2026-12-21) — fix: repair map injector and say what the checks do not cover | `bde8208` `c3d92cd` `b20b87d` `469fff2` `f9d64cf` |
+| `sqlite-store` | art_rag.py | `ed196c6` (2026-08-10) | `72b603c` (2026-12-21) — feat: track the application source that was never pushed | `72b603c` `8072d51` `d672483` `6f62a6d` `6af67e2` |
+| `chroma-store` | art_rag.py | `ed196c6` (2026-08-10) | `72b603c` (2026-12-21) — feat: track the application source that was never pushed | `72b603c` `8072d51` `d672483` `6f62a6d` `6af67e2` |
+| `ollama-backend` | art_rag.py | `ed196c6` (2026-08-10) | `72b603c` (2026-12-21) — feat: track the application source that was never pushed | `72b603c` `8072d51` `d672483` `6f62a6d` `6af67e2` |
+| `lmstudio-backend` | art_rag.py | `ed196c6` (2026-08-10) | `72b603c` (2026-12-21) — feat: track the application source that was never pushed | `72b603c` `8072d51` `d672483` `6f62a6d` `6af67e2` |
 | `document-store` | none — never pushed | — | — | — |
 <!-- MAP-HISTORY:END -->
 
-**Uncommitted working tree** (present locally, not in git): `art_rag.py`, `art_rag_config.json`, `art_rag_mcp.py`, `art_rag_mcp_gui.bat`, `requirements.txt`, `run.bat`, `templates/`. This is the state ISS-005 describes.
+**Uncommitted working tree:** none. As of `b627e18` every file the map names is tracked and pushed; `templates/images/` and run logs stay ignored as generated output.
 
 ---
 
