@@ -2,7 +2,9 @@
 
 **What this is.** A reference for anyone — human or AI assistant — who needs to change this code without breaking something they did not know was connected. It describes what the code *does*, read from the source, not what the file names or older documents suggest.
 
-**What state of the code it describes.** The working tree at git HEAD `9405345`, plus the uncommitted files listed in section 13. Git history is read from `origin/main`, whose newest commit is `584e42b` (2026-08-11). The local branch has no commits of its own: the repository was initialised locally and the GitHub remote fetched as a read-only reference.
+<!-- MAP-STATE:START -->
+**What state of the code it describes.** Generated against git HEAD `c3d92cd` — that is the commit this text was written against, and anything committed after it is not described here. Uncommitted working-tree changes are included and listed in section 13. Git history is read from `origin/main`, whose newest commit is `584e42b (2026-08-11)`. The local branch has no commits of its own: the repository was initialised locally and the GitHub remote fetched as a read-only reference.
+<!-- MAP-STATE:END -->
 
 **No secrets.** This document and `docs/system-map.html` contain no passwords, keys, tokens, connection strings or personal data. Where a credential is involved the map names the environment variable, never its value.
 
@@ -222,9 +224,11 @@ There is no test suite for the application itself. The checks that do exist, and
 
 | Check | Command | Covers |
 |---|---|---|
-| Map integrity and agreement | `node docs/tools/update-map-history.js --check-only` | Every box points at a real file, every edge names real boxes, no self-edges, every issue location is a real `file:line` within the file's length, and both documents list the same IDs |
-| Page renders | Open `docs/system-map.html` in a browser | The graph draws, tabs switch, clicking a box opens the panel, legend toggles hide their edge type, search dims, Esc clears |
-| CDN failure path | Block `cdn.jsdelivr.net` and reload | The page says the diagram cannot draw, names `SYSTEM_MAP.md`, and gives the command that serves the folder locally |
+| Map integrity and agreement | `node docs/tools/update-map-history.js --check-only` | Every box points at a real file, every edge names real boxes, no self-edges, every issue location is a real `file:line` within the file's length; both documents list exactly the same box and issue IDs in both directions; every `DATA.<key>` the page reads exists in its data block; and the two documents name the same commit |
+| Page renders | Open `docs/system-map.html` in a browser | The graph draws, tabs switch, clicking a box opens the panel, legend toggles hide their edge type, search dims, Esc clears. **Re-run this after any run of the injector**, not only when the page is first written: the injector rewrites the data block the page reads. |
+| CDN failure path | Block `cdn.jsdelivr.net` and reload | The page says the diagram cannot draw, names why, and points at `SYSTEM_MAP.md` and the tabs below it, which are its own code and still work |
+
+**What the integrity check does not catch.** It bounds a `file:line` pointer by the file's length only. A pointer to the right file at a line the code has moved past — say 40 lines up — passes. Only the issue register's locations get that check at all; the pointers in sections 1 to 10 are unchecked. Treat them as verified against the commit named above, and re-check by reading when in doubt.
 
 **Not covered by any automated check:** the Python application. Nothing exercises ingestion, retrieval, chat or the MCP server automatically. Any change to those paths is verified by hand until a suite exists.
 

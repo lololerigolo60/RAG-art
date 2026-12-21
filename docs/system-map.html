@@ -176,8 +176,16 @@ a.boxlink { color: var(--accent); cursor: pointer; text-decoration: underline; }
 
 <script type="application/json" id="map-data">
 {
-  "meta": {"describesCommit":"469fff2","historyRef":"origin/main","generatedBy":"docs/tools/update-map-history.js","nextReview":"2027-03-21"},
-  "columns": [{"id":"startup","label":"Startup and entry points"},{"id":"inputs","label":"Inputs"},{"id":"screens","label":"Main screens"},{"id":"actions","label":"Actions"},{"id":"background","label":"Background work"},{"id":"ops","label":"Operations and release"},{"id":"data","label":"Data and outside services"}],
+  "meta": {"describesCommit":"c3d92cd","historyRef":"origin/main","generatedBy":"docs/tools/update-map-history.js","nextReview":"2027-03-21"},
+  "columns": [
+    {"id":"startup","label":"Startup and entry points"},
+    {"id":"inputs","label":"Inputs"},
+    {"id":"screens","label":"Main screens"},
+    {"id":"actions","label":"Actions"},
+    {"id":"background","label":"Background work"},
+    {"id":"ops","label":"Operations and release"},
+    {"id":"data","label":"Data and outside services"}
+  ],
   "boxes": [
     {"id":"entry-run-bat","column":"startup","label":"run.bat","files":["run.bat"],"summary":"Windows launcher. Checks Python is on PATH, creates ./venv if missing, upgrades pip, then installs eight packages one at a time by trying to import each. Finally runs `venv\\Scripts\\python.exe art_rag.py` with no arguments.","history":{"added":{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"},"lastChanged":{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"},"recent":[{"sha":"ed196c6","date":"2026-08-10","subject":"Add files via upload"}]}},
     {"id":"entry-mcp-gui-bat","column":"startup","label":"art_rag_mcp_gui.bat","files":["art_rag_mcp_gui.bat"],"summary":"Second launcher. Runs `art_rag.py gui --mcp-port 8765`, which starts the GUI and an MCP HTTP server inside the same process. Assumes ./venv already exists — it never creates it.","history":null},
@@ -258,6 +266,9 @@ a.boxlink { color: var(--accent); cursor: pointer; text-decoration: underline; }
     {"id":"ISS-005","severity":"medium","description":"Five files that the application needs have never been pushed to GitHub: art_rag_mcp.py, art_rag_config.json, requirements.txt, art_rag_mcp_gui.bat and templates/. The pushed art_rag.py is 4,947 lines against 7,267 locally, so the public copy is missing the MCP server, the settings schema and roughly a third of the GUI. The repository does not describe the software that runs.","location":"art_rag_mcp.py:1","status":"open","reproduced":true,"fixedCommit":null},
     {"id":"ISS-006","severity":"low","description":"templates/ holds 24 one-off exploration scripts and their JSON output, all dated 14 November. Nothing in the application imports them and there is no runner, so they read as part of the codebase while being dead. They are also the only place a reader would look for example API usage.","location":"templates/search_final.py:1","status":"open","reproduced":false,"fixedCommit":null},
     {"id":"ISS-007","severity":"low","description":"_BearerAuth compares the request token with `!=`, which short-circuits on the first differing byte and leaks the token's correct prefix through response timing. Only relevant when ART_RAG_MCP_TOKEN is set. Use hmac.compare_digest.","location":"art_rag_mcp.py:770","status":"open","reproduced":false,"fixedCommit":null}
+  ],
+  "securityLog": [
+    {"date":"2026-12-21","reviewer":"Map builder, reading the code","note":"First pass. Read art_rag_config.json and both source files for hardcoded credentials; found none. Recorded ISS-003 and ISS-007."}
   ]
 }
 </script>
@@ -429,12 +440,10 @@ a.boxlink { color: var(--accent); cursor: pointer; text-decoration: underline; }
     if (typeof d3 === "undefined") {
       document.getElementById("canvas-wrap").innerHTML =
         "<div id='fallback'><h2>The graph library did not load</h2>" +
-        "<p>This page draws its diagram with D3 from a CDN. With no network the diagram cannot appear, " +
-        "but nothing is lost: open <code>docs/SYSTEM_MAP.md</code> in this folder for the same boxes, " +
-        "edges and issue register as text.</p>" +
-        "<p>To force the page to load its own assets, serve the folder locally with " +
-        "<code>python -m http.server</code> from the repository root and open " +
-        "<code>http://localhost:8000/docs/system-map.html</code>.</p></div>";
+        "<p>This page draws its diagram with D3, loaded from a CDN. With no network the diagram cannot " +
+        "appear — serving the folder over HTTP does not help, because the library is not in this folder. " +
+        "Nothing else is lost: the tabs, search and issue register below are this page's own code and " +
+        "still work, and <code>docs/SYSTEM_MAP.md</code> holds the same boxes, edges and issues as text.</p></div>";
       return;
     }
 
