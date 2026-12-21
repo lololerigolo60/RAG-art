@@ -35,6 +35,8 @@ Backend LLM :
 Usage CLI :
     python art_rag.py                                   # lance l'interface graphique (par défaut)
     python art_rag.py gui                                # idem, explicite
+    python art_rag.py gui --mcp-port 8765                # GUI + serveur MCP (pilotage par agent IA, ex: Goose)
+    python art_rag.py mcp                                # serveur MCP seul (stdio) — voir art_rag_mcp.py
 
     python art_rag.py ingest --file "mon_livre.pdf"
     python art_rag.py ingest --dir "./mes_documents"
@@ -44,6 +46,10 @@ Usage CLI :
     python art_rag.py query "Quelles techniques utilisait Le Caravage pour le clair-obscur ?"
     python art_rag.py query "Décris le style pointilliste" --top-k 5
     python art_rag.py query "..." --courant "Impressionnisme"
+
+    python art_rag.py agent "Quelles couches de glacis Rembrandt utilisait-il dans ses autoportraits tardifs ?"
+        # Diagnostique les lacunes du RAG, propose des sources web/musées ciblées sur les sous-thèmes
+        # manquants, demande une validation manuelle (indices) avant toute ingestion, puis répond.
 
 Dépendances :
     pip install chromadb pypdf requests customtkinter --break-system-packages
@@ -84,6 +90,7 @@ from threading import RLock, Semaphore
 from typing import Optional
 
 import requests
+import webbrowser
 
 try:
     from pypdf import PdfReader
@@ -111,6 +118,11 @@ try:
 except ImportError as _pil_err:
     Image = None
     PIL_IMPORT_ERROR = str(_pil_err)
+
+try:
+    from PIL import ImageTk
+except ImportError:
+    ImageTk = None
 
 
 # ============================================================
@@ -153,6 +165,38 @@ OLLAMA_AUTOTAG_MODEL = OLLAMA_LLM_MODEL
 # fourni, avec un gain de vitesse en génération qu'une quantization ne peut plus donner
 # une fois qu'on est déjà en Q4_K_M sur le gros modèle.
 OLLAMA_ANSWER_MODEL = "gemma4:12b"
+
+# Modèle "thinking" utilisé pour les itérations de recueil RAG (raisonnement court avant
+# de décider s'il faut relancer une recherche). Adapte vers un modèle reasoning dédié si
+# disponible localement (qwen3, deepseek-r1...) ; sinon le modèle de référence suffit,
+# le raisonnement interne étant de toute façon discarded (voir _ollama_chat / think=True).
+OLLAMA_THINKING_MODEL = OLLAMA_LLM_MODEL
+
+# Nombre max d'itérations de recherche RAG en mode thinking avant de passer à la
+# construction finale du prompt, même si le modèle n'a pas déclaré le contexte suffisant.
+MAX_RAG_ITERATIONS = 3
+
+# AGENT_MAX_ITERATIONS : nombre max d'itérations de diagnostic de lacune (voir analyze_rag_gap /
+# agent_investigate) avant d'arrêter la recherche de sources complémentaires, même si le modèle
+# n'a pas déclaré la base suffisante. Même logique que MAX_RAG_ITERATIONS mais pour l'agent de
+# comblement de lacunes (onglet "Agent" / commande CLI `agent`), qui construit en plus une liste
+# de sources web candidates au lieu de se contenter d'un prompt image.
+AGENT_MAX_ITERATIONS = 3
+
+# AGENT_CANDIDATES_PER_QUERY : nombre max de résultats récupérés par source (Wikipedia, Met
+# Museum, recherche web) pour CHAQUE requête ciblée que l'agent construit lui-même. Volontairement
+# plus bas que ce qu'on demanderait pour une recherche manuelle (onglet "Web Search") : l'agent
+# peut lancer plusieurs requêtes par itération et plusieurs itérations, le nombre total de
+# candidats à passer en revue grossit vite.
+AGENT_CANDIDATES_PER_QUERY = 4
+
+# num_predict pour la décision d'itération RAG. Attention : chez un modèle thinking, ce budget
+# couvre le raisonnement interne (message.thinking, jamais lu) ET le JSON final (message.content).
+# Une valeur trop basse coupe le modèle avant qu'il ait même commencé à écrire content -> content
+# vide -> échec de parsing JSON. La brièveté du résultat final est imposée par
+# RAG_DECISION_SYSTEM_PROMPT, pas par ce budget : il doit rester généreux pour laisser la place
+# au raisonnement.
+RAG_DECISION_NUM_PREDICT = 3200
 # OLLAMA_EMBED_TIMEOUT à 60s suffit largement quand l'embedding tourne seul. Mais en
 # granularité "chunk", des appels de chat 31B tournent en continu à côté (LLM_CONCURRENCY),
 # et même si la VRAM tient, l'embedding doit alors attendre son tour de calcul GPU derrière
@@ -169,6 +213,12 @@ OLLAMA_VISION_TIMEOUT = 300              # l'analyse d'image peut être lente su
 # nouvelle question si tu enchaînes des recherches RAG dans le GUI. Avec 32 Go de VRAM
 # (RTX 5090) il n'y a aucune raison de ne pas le garder chargé plus longtemps.
 OLLAMA_KEEP_ALIVE = "30m"
+# OLLAMA_EMBED_KEEP_ALIVE : durée pendant laquelle Ollama garde le modèle d'embedding chargé.
+# Distinct de OLLAMA_KEEP_ALIVE (30m) car le modèle d'embedding est petit et rapide à recharger.
+# Avec un keep_alive long, si un autre modèle (qwen3.5:9b) s'intercale entre deux passes,
+# Ollama garde l'instance bge-m3 enregistrée (partiellement évictée de la VRAM) → hang.
+# 2 min suffit largement : les chunks d'un même lot sont traités en quelques secondes.
+OLLAMA_EMBED_KEEP_ALIVE = "2m"
 
 # OLLAMA_NUM_CTX : taille de la fenêtre de contexte demandée à Ollama (en tokens). Sans
 # valeur explicite, Ollama peut retomber sur une valeur par défaut trop petite (les
@@ -185,7 +235,7 @@ OLLAMA_KEEP_ALIVE = "30m"
 # OLLAMA_KV_CACHE_TYPE=q8_0. Si les réponses se coupent encore, monte à 24576 ou 32768 (le
 # 31B en Q4_K_M avec kv cache q8_0 doit encore passer confortablement dans 32 Go de VRAM),
 # ou réduis MAX_CHAT_HISTORY_MESSAGES / TOP_K_DEFAULT pour laisser plus de place à la réponse.
-OLLAMA_NUM_CTX = 16384
+OLLAMA_NUM_CTX = 32768
 
 # OLLAMA_NUM_PREDICT : nombre maximum de tokens que le modèle est autorisé à générer pour une
 # réponse. Sans valeur explicite, Ollama retombe sur son propre défaut (selon les versions,
@@ -291,8 +341,11 @@ SETTINGS_SCHEMA = [
     ("OLLAMA_LLM_MODEL", str, "Ollama", "Reference LLM model", "Vision analysis + default value if the others aren't set", False),
     ("OLLAMA_VISION_MODEL", str, "Ollama", "Vision model", "Used for artwork analysis (Artwork Analysis tab)", False),
     ("OLLAMA_ANSWER_MODEL", str, "Ollama", "Answer model (RAG chat)", "Used to answer questions in Chat", False),
+    ("OLLAMA_THINKING_MODEL", str, "Ollama", "Thinking model (iterative RAG)",
+     "Used to decide RAG search refinement before building an image prompt", False),
     ("OLLAMA_AUTOTAG_MODEL", str, "Ollama", "Auto-tagging model", "Used to extract movement/artist/period/technique", False),
     ("OLLAMA_KEEP_ALIVE", str, "Ollama", "VRAM keep-alive duration", "E.g.: 30m, 1h, -1 (indefinitely)", False),
+    ("OLLAMA_EMBED_KEEP_ALIVE", str, "Ollama", "Embedding keep-alive", "Short duration (2m) to avoid stale VRAM state when switching models", False),
     # --- Performance ---
     ("OLLAMA_NUM_CTX", int, "Performance", "Context size (tokens)", "Shared prompt + response window", False),
     ("OLLAMA_NUM_PREDICT", int, "Performance", "Max response length (tokens)", "-1 for unlimited (bounded by context)", False),
@@ -314,6 +367,9 @@ SETTINGS_SCHEMA = [
     ("WIKIPEDIA_LANG", str, "Web Search", "Wikipedia language", "Ex: fr, en", False),
     ("WEB_SEARCH_TIMEOUT", int, "Web Search", "Search timeout (s)", "", False),
     ("WEB_FETCH_TIMEOUT", int, "Web Search", "Page fetch timeout (s)", "", False),
+    # --- Agent autonome (détection de lacunes RAG) ---
+    ("AGENT_MAX_ITERATIONS", int, "Agent", "Max gap-analysis iterations", "Before the agent stops searching for more sources", False),
+    ("AGENT_CANDIDATES_PER_QUERY", int, "Agent", "Candidates per targeted query", "Per source (Wikipedia/Met/Web), per query the agent builds", False),
 ]
 
 
@@ -368,7 +424,10 @@ ressource pertinente n'a été trouvée : réponds alors simplement en professio
 la base de connaissances.
 
 Réponds en français, sauf demande explicite contraire (par exemple lorsqu'on te demande un prompt en anglais
-pour une IA générative d'image)."""
+pour une IA générative d'image).
+
+Mets systématiquement en forme tes réponses en markdown léger (elles seront affichées mises en page dans le chat) : ## pour les titres de section, **gras** pour les notions clés, *italique* pour les termes étrangers ou les noms d'œuvres, `code` pour les termes techniques, - pour les listes à puces. Reste lisible, ne sur-formate pas une réponse purement conversationnelle.
+Quand ta r\u00e9ponse d\u00e9signe des \u0153uvres pr\u00e9cises (tableaux, peintures), termine-la par, une par ligne et en tout dernier, au maximum 3 lignes de la forme : ARTWORK|Artiste \u2014 Titre (un tiret U+2014 s\u00e9pare l\u2019artiste du titre, artiste vide si inconnu). **IMPORTANT** : le \u00ab Titre \u00bb doit \u00eatre le **titre officiel de l\u2019\u0153uvre (titre de catalogue, en langue originale)** \u2014 c\u2019est le nom qu\u00e9 utilise le mus\u00e9e ou l\u2019article Wikipedia de l\u2019\u0153uvre (par ex. \u00ab The Old Guitarist \u00bb, \u00ab The Life \u00bb, \u00ab Family of Saltimbanques \u00bb, \u00ab Girl before a Mirror \u00bb), et non une traduction ou reformulation. Ces lignes seront retir\u00e9es de l\u2019affichage et servies \u00e0 chercher une image de l\u2019\u0153uvre sur internet (mus\u00e9es ou web). Aucune \u0153uvre d\u00e9sign\u00e9e ? aucune ligne ARTWORK."""
 
 
 # ============================================================
@@ -561,7 +620,8 @@ def check_ollama_models() -> bool:
         return False
 
     missing = []
-    required_models = {OLLAMA_EMBED_MODEL, OLLAMA_LLM_MODEL, OLLAMA_ANSWER_MODEL, OLLAMA_AUTOTAG_MODEL}
+    required_models = {OLLAMA_EMBED_MODEL, OLLAMA_LLM_MODEL, OLLAMA_ANSWER_MODEL, OLLAMA_AUTOTAG_MODEL,
+                       OLLAMA_THINKING_MODEL}
     for required in required_models:
         base_name = required.split(":")[0]
         if required not in installed and base_name not in installed_base:
@@ -609,7 +669,8 @@ def check_ollama_models() -> bool:
 #     attend un content en liste de blocs {"type": "image_url", "image_url": {"url": "data:..."}}.
 
 
-def _ollama_chat(model, messages, *, stream, json_mode, timeout, num_predict, images, on_token, stats):
+def _ollama_chat(model, messages, *, stream, json_mode, timeout, num_predict, images, on_token, stats,
+                  think=False):
     if images:
         messages = messages[:-1] + [{**messages[-1], "images": images}]
 
@@ -626,6 +687,11 @@ def _ollama_chat(model, messages, *, stream, json_mode, timeout, num_predict, im
     }
     if json_mode:
         payload["format"] = "json"
+    if think:
+        # Modèles reasoning (qwen3, deepseek-r1...) : Ollama sépare message.thinking du
+        # message.content final. On ne lit jamais .thinking ci-dessous (streamé ou non) :
+        # seul .content (déjà censé être court, cf. RAG_DECISION_SYSTEM_PROMPT) remonte.
+        payload["think"] = True
 
     if not stream:
         resp = requests.post(f"{OLLAMA_HOST}/api/chat", json=payload, timeout=timeout)
@@ -670,7 +736,11 @@ def _collect_stats_lmstudio(stats: Optional[dict], data: dict):
     stats["done_reason"] = finish_reason or ""
 
 
-def _lmstudio_chat(model, messages, *, stream, json_mode, timeout, num_predict, images, on_token, stats):
+def _lmstudio_chat(model, messages, *, stream, json_mode, timeout, num_predict, images, on_token, stats,
+                    think=False):
+    # think : ignoré côté LM Studio/llama.cpp (pas d'équivalent de l'option "think" d'Ollama
+    # sur ce backend) ; accepté ici uniquement pour garder une signature commune avec
+    # _ollama_chat et éviter un TypeError quand llm_chat() est appelé avec think=True.
     if images:
         last = messages[-1]
         content_blocks = [{"type": "text", "text": last["content"]}]
@@ -729,17 +799,22 @@ def llm_chat(
     images: Optional[list] = None,
     on_token=None,
     stats: Optional[dict] = None,
+    think: bool = False,
 ) -> str:
     """
     Point d'entrée unique pour un appel de chat (avec ou sans image, avec ou sans streaming,
     avec ou sans sortie JSON forcée), quel que soit LLM_BACKEND. Retourne le texte de la réponse
     complète. `images` : liste de chaînes base64 (0 ou 1 image généralement, plusieurs possibles
     selon le modèle vision utilisé).
+
+    think : active le mode raisonnement Ollama (ignoré côté LM Studio). Le raisonnement interne
+    du modèle n'est jamais renvoyé par cette fonction (seul message.content remonte) : think=True
+    sert seulement à laisser le modèle "réfléchir" avant de produire une sortie courte.
     """
     kwargs = dict(
         model=model, messages=messages, stream=stream, json_mode=json_mode,
         timeout=timeout, num_predict=num_predict, images=images,
-        on_token=on_token, stats=stats,
+        on_token=on_token, stats=stats, think=think,
     )
     if LLM_BACKEND == "lmstudio":
         return _lmstudio_chat(**kwargs)
@@ -754,7 +829,7 @@ def llm_embed(model: str, text: str, timeout: int = OLLAMA_EMBED_TIMEOUT) -> lis
         return resp.json()["data"][0]["embedding"]
     resp = requests.post(
         f"{OLLAMA_HOST}/api/embeddings",
-        json={"model": model, "prompt": text, "keep_alive": OLLAMA_KEEP_ALIVE},
+        json={"model": model, "prompt": text, "keep_alive": OLLAMA_EMBED_KEEP_ALIVE},
         timeout=timeout,
     )
     resp.raise_for_status()
@@ -975,26 +1050,52 @@ def init_sqlite(db_path: str) -> sqlite3.Connection:
     return conn
 
 
+def _coerce_str(value, default: str = "") -> str:
+    """
+    Normalise une valeur venue du LLM en string.
+    Parfois le model renvoie une liste (ex: ["Judith", "Bernin"]) ou un dictionnaire
+    la ou le prompt attend une string, ce qui provoque :
+        sqlite3.InterfaceError: Error binding parameter N: type 'list' is not supported
+    On gere : None, str, list/tuple (jointure par ", "), dict (repr json), int/float.
+    """
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, (list, tuple)):
+        # Liste de mots-cles retournee dans un champ string : on la joignit proprement.
+        parts = [str(x).strip() for x in value if str(x).strip()]
+        return ", ".join(parts)
+    if isinstance(value, dict):
+        try:
+            return json.dumps(value, ensure_ascii=False)
+        except Exception:
+            return str(value)
+    # int, float, bool, ...
+    return str(value)
+
+
 def save_chunk_sqlite(conn: sqlite3.Connection, chunk: Chunk):
     with _db_lock:
+        meta = chunk.metadata
         conn.execute(
             """INSERT OR REPLACE INTO chunks
                (id, source_file, chunk_index, text, courant, artiste, periode, technique,
                 mots_cles, confiance_autotag, oeuvre, type_contenu)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
-                chunk.id,
-                chunk.source_file,
-                chunk.chunk_index,
-                chunk.text,
-                chunk.metadata.courant,
-                chunk.metadata.artiste,
-                chunk.metadata.periode,
-                chunk.metadata.technique,
-                json.dumps(chunk.metadata.mots_cles, ensure_ascii=False),
-                chunk.metadata.confiance_autotag,
-                chunk.metadata.oeuvre,
-                chunk.metadata.type_contenu,
+                str(chunk.id or ""),
+                _coerce_str(chunk.source_file),
+                int(chunk.chunk_index),
+                _coerce_str(chunk.text),
+                _coerce_str(meta.courant),
+                _coerce_str(meta.artiste),
+                _coerce_str(meta.periode),
+                _coerce_str(meta.technique),
+                json.dumps(meta.mots_cles or [], ensure_ascii=False),
+                _coerce_str(meta.confiance_autotag),
+                _coerce_str(meta.oeuvre),
+                _coerce_str(meta.type_contenu, default="document"),
             ),
         )
         conn.commit()
@@ -1033,6 +1134,134 @@ def is_already_ingested(conn: sqlite3.Connection, source_file: str, content_hash
         return False
     # Les anciennes entrees, sans hash, restent intactes et continuent a etre utilisables.
     return not content_hash or not state["content_hash"] or state["content_hash"] == content_hash
+
+
+# ============================================================
+# BIBLIOTHÈQUE / GESTION DE LA BASE (onglet "Library")
+# ============================================================
+#
+# Contrairement au reste du pipeline (ingestion, recherche), rien ici ne modifie le contenu
+# de la base : ces fonctions donnent une VUE sur ce qui a déjà été ingéré (list_ingested_sources,
+# get_knowledge_base_stats) et un moyen de la maintenir en état sain (check_database_integrity,
+# qui s'appuie sur repair_source_vector_index défini plus bas). delete_source_file existait déjà
+# mais n'était utilisée qu'en interne avant une ré-ingestion forcée ; elle est réutilisée telle
+# quelle pour la suppression manuelle depuis l'onglet Library.
+
+def list_ingested_sources(conn: sqlite3.Connection, sort: str = "recent") -> list:
+    """
+    Vue d'ensemble de toutes les sources ingérées (documents et analyses d'œuvres confondus).
+
+    Le nombre de chunks est RECOMPTÉ depuis la table `chunks` plutôt que lu depuis le
+    compteur figé `ingested_files.nb_chunks`, qui peut dériver si une suppression ou une
+    interruption a laissé les deux tables désynchronisées. Les valeurs de tags sont les
+    valeurs DISTINCTES rencontrées parmi les chunks de la source : pour la plupart des
+    documents (granularité "document") il n'y en a qu'une par champ, mais un livre traité
+    en granularité "chunk" peut légitimement mélanger plusieurs artistes/courants.
+
+    sort : "recent" (défaut, dernière mise à jour d'abord), "name" (alphabétique),
+    "chunks" (les plus gros d'abord).
+    """
+    order_map = {
+        "recent": "f.updated_at DESC",
+        "name": "f.source_file ASC",
+        "chunks": "nb_chunks_actual DESC",
+    }
+    order_clause = order_map.get(sort, order_map["recent"])
+    rows = conn.execute(f"""
+        SELECT
+            f.source_file,
+            f.source_path,
+            f.ingested_at,
+            f.updated_at,
+            COUNT(c.id) AS nb_chunks_actual,
+            GROUP_CONCAT(DISTINCT NULLIF(c.courant, '')) AS courants,
+            GROUP_CONCAT(DISTINCT NULLIF(c.artiste, '')) AS artistes,
+            GROUP_CONCAT(DISTINCT NULLIF(c.periode, '')) AS periodes,
+            GROUP_CONCAT(DISTINCT NULLIF(c.technique, '')) AS techniques,
+            GROUP_CONCAT(DISTINCT NULLIF(c.oeuvre, '')) AS oeuvres,
+            GROUP_CONCAT(DISTINCT NULLIF(c.type_contenu, '')) AS types_contenu
+        FROM ingested_files f
+        LEFT JOIN chunks c ON c.source_file = f.source_file
+        GROUP BY f.source_file
+        ORDER BY {order_clause}
+    """).fetchall()
+
+    def _split(value):
+        return [v for v in (value or "").split(",") if v]
+
+    sources = []
+    for row in rows:
+        sources.append({
+            "source_file": row[0],
+            "source_path": row[1] or "",
+            "ingested_at": row[2] or "",
+            "updated_at": row[3] or "",
+            "nb_chunks": row[4],
+            "courants": _split(row[5]),
+            "artistes": _split(row[6]),
+            "periodes": _split(row[7]),
+            "techniques": _split(row[8]),
+            "oeuvres": _split(row[9]),
+            "types_contenu": _split(row[10]),
+        })
+    return sources
+
+
+def get_knowledge_base_stats(conn: sqlite3.Connection, top_n: int = 15) -> dict:
+    """
+    Statistiques globales de la base : compteurs totaux + répartition (top_n valeurs les
+    plus fréquentes) par courant/artiste/technique/type_contenu. Aucune requête de ce type
+    n'existait jusqu'ici — utile pour repérer d'un coup d'œil les angles morts de la base
+    (ex: 40 chunks sur l'impressionnisme, zéro sur le cubisme).
+    """
+    total_sources = conn.execute("SELECT COUNT(*) FROM ingested_files").fetchone()[0]
+    total_chunks = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+
+    def _top_values(field: str) -> list:
+        # `field` provient toujours d'une liste blanche codée en dur ci-dessous, jamais d'une
+        # entrée utilisateur : l'interpolation directe dans le SQL est donc sans risque ici.
+        rows = conn.execute(f"""
+            SELECT {field}, COUNT(*) AS n
+            FROM chunks
+            WHERE {field} IS NOT NULL AND TRIM({field}) != ''
+            GROUP BY {field}
+            ORDER BY n DESC
+            LIMIT ?
+        """, (top_n,)).fetchall()
+        return [{"value": row[0], "count": row[1]} for row in rows]
+
+    return {
+        "total_sources": total_sources,
+        "total_chunks": total_chunks,
+        "by_courant": _top_values("courant"),
+        "by_artiste": _top_values("artiste"),
+        "by_technique": _top_values("technique"),
+        "by_type_contenu": _top_values("type_contenu"),
+    }
+
+
+TAG_FIELDS = {"courant", "artiste", "periode", "technique", "oeuvre"}
+
+
+def get_distinct_tag_values(conn: sqlite3.Connection, field: str) -> list:
+    """
+    Valeurs distinctes déjà utilisées pour un champ de tag donné, triées par fréquence
+    décroissante puis alphabétique. Alimente les menus déroulants des formulaires de
+    saisie manuelle (onglets Documents / Artwork Analysis) pour que l'utilisateur
+    réutilise une valeur déjà en base plutôt que d'en retaper une variante légèrement
+    différente (ex: "Rembrandt" vs "Rembrandt van Rijn" vs "REMBRANDT"), ce qui fragmente
+    silencieusement les filtres de recherche par tag.
+    """
+    if field not in TAG_FIELDS:
+        raise ValueError(f"Champ de tag inconnu : {field!r} (attendu parmi {sorted(TAG_FIELDS)})")
+    rows = conn.execute(f"""
+        SELECT {field}, COUNT(*) AS n
+        FROM chunks
+        WHERE {field} IS NOT NULL AND TRIM({field}) != ''
+        GROUP BY {field}
+        ORDER BY n DESC, {field} ASC
+    """).fetchall()
+    return [row[0] for row in rows]
 
 
 # ============================================================
@@ -1183,6 +1412,171 @@ def repair_source_vector_index(conn: sqlite3.Connection, collection, source_file
     if repaired:
         print(f"  [REPARATION] {repaired} vecteur(s) Chroma restaure(s) pour {source_file}")
     return repaired
+
+
+def check_database_integrity(conn: sqlite3.Connection, collection, repair: bool = True,
+                              progress_callback=None) -> dict:
+    """
+    Vérifie la cohérence SQLite <-> ChromaDB sur TOUTE la base (contrairement à
+    repair_source_vector_index, qui ne traite qu'une seule source à la fois pendant
+    l'ingestion). Deux types d'incohérence, dans les deux sens :
+
+      - vecteurs MANQUANTS dans Chroma pour un chunk qui existe en SQLite (interruption
+        pendant l'ingestion, SQLite étant toujours écrit avant Chroma) -> ré-embedding et
+        upsert via repair_source_vector_index, source par source.
+      - vecteurs ORPHELINS dans Chroma sans chunk SQLite correspondant (ex: suppression
+        partielle, plantage entre les deux écritures) -> supprimés de la collection,
+        SQLite restant la source de vérité.
+
+    progress_callback(source_file, i, total) optionnel, appelé avant de traiter chaque
+    source, pour afficher une progression dans un GUI/CLI.
+
+    Retourne un rapport : {"sources_checked", "vectors_repaired", "orphans_removed", "errors"}.
+    """
+    report = {"sources_checked": 0, "vectors_repaired": 0, "orphans_removed": 0, "errors": []}
+
+    sources = [row[0] for row in conn.execute("SELECT DISTINCT source_file FROM chunks").fetchall()]
+    report["sources_checked"] = len(sources)
+    for i, source_file in enumerate(sources, start=1):
+        if progress_callback:
+            progress_callback(source_file, i, len(sources))
+        if not repair:
+            continue
+        try:
+            report["vectors_repaired"] += repair_source_vector_index(conn, collection, source_file)
+        except Exception as e:
+            report["errors"].append(f"{source_file} : {e}")
+
+    try:
+        all_sqlite_ids = {row[0] for row in conn.execute("SELECT id FROM chunks").fetchall()}
+        chroma_ids = set(collection.get(include=[]).get("ids", []))
+        orphan_ids = chroma_ids - all_sqlite_ids
+        if orphan_ids and repair:
+            collection.delete(ids=list(orphan_ids))
+        report["orphans_removed"] = len(orphan_ids)
+    except Exception as e:
+        report["errors"].append(f"Vérification des vecteurs orphelins Chroma : {e}")
+
+    return report
+
+
+def find_near_duplicate_chunks(conn: sqlite3.Connection, collection, threshold: float = 0.93,
+                                cross_source_only: bool = True, k_neighbors: int = 10,
+                                max_chunks: int = 50000, progress_callback=None) -> list:
+    """
+    Détecte les paires de chunks dont le CONTENU est quasi identique par similarité cosinus
+    de leurs embeddings — complément de `content_fingerprint`, qui ne détecte que les
+    doublons stricts d'un fichier ENTIER déjà ingéré à l'identique. Ce que `content_fingerprint`
+    ne voit pas : un même passage collé dans deux fichiers différents (même page Wikipedia
+    ingérée deux fois sous des noms différents, extrait cité dans deux ouvrages, page scrapée
+    deux fois à des dates différentes...).
+
+    Réutilise les embeddings déjà calculés et stockés dans ChromaDB lors de l'ingestion :
+    aucun nouvel appel à Ollama n'est nécessaire.
+
+    S'appuie sur l'index de proximité déjà construit par ChromaDB plutôt que de comparer tous
+    les chunks entre eux (une matrice de similarité complète coûte O(n²) en mémoire et en
+    temps : ingérable au-delà de quelques milliers de chunks, largement dépassés en usage réel
+    dès qu'on ingère plusieurs livres). Pour chaque chunk, on ne demande que ses `k_neighbors`
+    plus proches voisins à l'index ANN, puis on calcule la similarité cosinus EXACTE sur ces
+    seuls candidats à partir des embeddings déjà en mémoire — la distance renvoyée par Chroma
+    dépend elle de la métrique configurée sur la collection (L2 par défaut ici), donc pas
+    directement comparable à un seuil de similarité cosinus.
+
+    Contrepartie de cette approche (approximative mais scalable, contre exhaustive mais O(n²)) :
+    si TOUS les k_neighbors plus proches voisins d'un chunk appartiennent à sa propre source
+    (répétitions internes fréquentes dans un même document) et que cross_source_only=True, un
+    doublon cross-source un peu moins proche peut passer sous le radar. Augmente k_neighbors
+    si c'est le cas.
+
+    threshold : similarité cosinus minimale pour retenir une paire (1.0 = vecteurs identiques).
+    0.93 est un point de départ raisonnable — au-delà, il s'agit presque toujours de vraies
+    redites plutôt que d'un simple air de famille thématique ; à ajuster selon le modèle
+    d'embedding utilisé.
+    cross_source_only : si True (défaut), ignore les paires de chunks appartenant au MÊME
+    fichier source (répétitions internes normales, ex: un titre de section qui revient), pour
+    ne garder que les doublons ENTRE deux sources différentes — le cas visé ici.
+    k_neighbors : nombre de plus proches voisins interrogés par chunk auprès de l'index Chroma.
+    max_chunks : garde-fou sur le nombre total de chunks en base — reste un filet de sécurité
+    contre une base démesurée, la charge de travail réelle étant bien plus légère qu'une
+    comparaison exhaustive.
+    progress_callback(i, total) optionnel, appelé après chaque lot de chunks interrogés.
+
+    Retourne une liste de dicts triée par similarité décroissante :
+    {"chunk_a": {...}, "chunk_b": {...}, "similarity": float}
+    où chunk_a/chunk_b = {"id", "source_file", "chunk_index", "text"}.
+    """
+    import numpy as np  # dépendance transitive de chromadb, donc déjà présente si chromadb l'est
+
+    rows = conn.execute("SELECT id, source_file, chunk_index, text FROM chunks ORDER BY id").fetchall()
+    if len(rows) < 2:
+        return []
+    if len(rows) > max_chunks:
+        raise ValueError(
+            f"{len(rows)} chunks en base, au-delà de la limite de {max_chunks}. Augmente "
+            f"max_chunks si tu sais ce que tu fais."
+        )
+    row_by_id = {row[0]: {"id": row[0], "source_file": row[1], "chunk_index": row[2], "text": row[3]}
+                 for row in rows}
+    ids = list(row_by_id.keys())
+
+    chroma_data = collection.get(ids=ids, include=["embeddings"])
+    fetched_ids = list(chroma_data.get("ids", []))
+    embeddings = chroma_data.get("embeddings", [])
+    if len(fetched_ids) < 2:
+        return []
+
+    # float32 : suffisant pour une similarité cosinus, moitié moins de mémoire que le défaut
+    # float64 — sensible dès que la base atteint plusieurs dizaines de milliers de chunks.
+    matrix = np.array(embeddings, dtype=np.float32)
+    norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+    norms[norms == 0] = 1e-12  # évite une division par zéro pour un éventuel vecteur nul
+    normalized = matrix / norms
+    embedding_by_id = dict(zip(fetched_ids, normalized))
+
+    n = len(fetched_ids)
+    batch_size = 300
+    n_results = k_neighbors + 1  # +1 : un chunk se retrouve toujours lui-même parmi ses voisins
+
+    seen_pairs = set()
+    pairs = []
+    for start in range(0, n, batch_size):
+        batch_ids = fetched_ids[start:start + batch_size]
+        if progress_callback:
+            progress_callback(start, n)
+
+        results = collection.query(
+            query_embeddings=[embedding_by_id[i].tolist() for i in batch_ids],
+            n_results=n_results,
+            include=[],
+        )
+        neighbor_id_lists = results.get("ids", [])
+
+        for query_id, neighbor_ids in zip(batch_ids, neighbor_id_lists):
+            chunk_a = row_by_id.get(query_id)
+            vec_a = embedding_by_id.get(query_id)
+            if not chunk_a or vec_a is None:
+                continue
+            for neighbor_id in neighbor_ids:
+                if neighbor_id == query_id:
+                    continue
+                pair_key = frozenset((query_id, neighbor_id))
+                if pair_key in seen_pairs:
+                    continue
+                chunk_b = row_by_id.get(neighbor_id)
+                vec_b = embedding_by_id.get(neighbor_id)
+                if not chunk_b or vec_b is None:
+                    continue
+                if cross_source_only and chunk_a["source_file"] == chunk_b["source_file"]:
+                    continue
+                sim = float(np.dot(vec_a, vec_b))
+                if sim < threshold:
+                    continue
+                seen_pairs.add(pair_key)
+                pairs.append({"chunk_a": chunk_a, "chunk_b": chunk_b, "similarity": sim})
+
+    pairs.sort(key=lambda p: p["similarity"], reverse=True)
+    return pairs
 
 
 def migrate_matching_legacy_source(conn: sqlite3.Connection, collection, legacy_source: str,
@@ -1835,10 +2229,57 @@ def search_met_museum(query: str, max_results: int = 5) -> list:
     return results
 
 
-def download_image_bytes(url: str, timeout: int = WEB_SEARCH_TIMEOUT) -> Optional[bytes]:
-    """Télécharge une image depuis une URL et retourne ses octets bruts, ou None en cas d'échec."""
+def search_artic(query: str, max_results: int = 5) -> list:
+    """
+    Recherche dans l'Open Access API de l'Art Institute of Chicago (gratuite, sans clé).
+    Contrairement au Met Museum (dont l'endpoint de recherche ne renvoie que des IDs, d'où un
+    second appel réseau par objet), le paramètre `fields` de l'AIC permet de récupérer
+    directement toutes les métadonnées utiles en UN seul appel — aucune requête
+    supplémentaire nécessaire pour le détail de chaque œuvre.
+    """
+    fields = ("id,title,artist_display,date_display,medium_display,dimensions,"
+              "department_title,place_of_origin,credit_line,image_id,is_public_domain")
     try:
-        resp = requests.get(url, timeout=timeout)
+        resp = requests.get(
+            "https://api.artic.edu/api/v1/artworks/search",
+            params={"q": query, "limit": max_results, "fields": fields},
+            headers={"AIC-User-Agent": WEB_USER_AGENT},
+            timeout=WEB_SEARCH_TIMEOUT,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+    except (requests.RequestException, json.JSONDecodeError) as e:
+        print(f"  [X] Recherche Art Institute of Chicago échouée : {e}")
+        return []
+
+    # L'URL de base des images IIIF est renvoyée dynamiquement par l'API (config.iiif_url) —
+    # la documentation officielle recommande explicitement de ne pas la coder en dur.
+    iiif_url = (payload.get("config") or {}).get("iiif_url") or "https://www.artic.edu/iiif/2"
+
+    results = []
+    for obj in payload.get("data", []):
+        title = obj.get("title") or "(sans titre)"
+        artist = (obj.get("artist_display") or "").replace("\n", ", ")
+        snippet_parts = [p for p in (artist, obj.get("date_display", ""), obj.get("medium_display", "")) if p]
+        results.append({
+            "source": "artic",
+            "title": f"{title} — {artist}" if artist else title,
+            "url": f"https://www.artic.edu/artworks/{obj['id']}",
+            "snippet": ", ".join(snippet_parts),
+            "_object_data": obj,      # évite un second appel réseau lors de la récupération du contenu
+            "_iiif_url": iiif_url,
+        })
+    return results
+
+
+def download_image_bytes(url: str, timeout: int = WEB_SEARCH_TIMEOUT) -> Optional[bytes]:
+    """Télécharge une image depuis une URL et retourne ses octets bruts, ou None en cas d'échec.
+
+    Envoie aussi `AIC-User-Agent` : le serveur IIIF de l'Art Institute of Chicago renvoie 403
+    sans cet en-tête (les autres sources l'ignorent, aucun effet de bord).
+    """
+    try:
+        resp = requests.get(url, headers={"AIC-User-Agent": WEB_USER_AGENT}, timeout=timeout)
         resp.raise_for_status()
         return resp.content
     except requests.RequestException as e:
@@ -1901,6 +2342,85 @@ def search_web_ddgs(query: str, max_results: int = 5, languages: tuple = WEB_SEA
     return merged
 
 
+def _wikimedia_meta_value(extmetadata: dict, key: str) -> str:
+    """Extrait proprement un champ extmetadata de l'API Wikimedia Commons — chaque champ est
+    un dict {"value": ..., "source": ...}, potentiellement absent pour un fichier donné."""
+    return (extmetadata.get(key) or {}).get("value", "") or ""
+
+
+def search_wikimedia_commons(query: str, max_results: int = 5) -> list:
+    """
+    Recherche de fichiers (images) sur Wikimedia Commons (API MediaWiki officielle, gratuite,
+    sans clé, même famille d'API que Wikipedia) — bonne complémentarité avec search_wikipedia
+    pour l'iconographie : une même recherche thématique peut renvoyer le texte encyclopédique
+    ET des images libres de droits illustrant le sujet (reproductions d'œuvres, photos de
+    monuments, portraits d'artistes...).
+
+    Un seul appel (generator=search + prop=imageinfo) suffit pour obtenir à la fois les
+    fichiers correspondants et leurs métadonnées (URL, description, auteur, licence).
+    """
+    try:
+        resp = requests.get(
+            "https://commons.wikimedia.org/w/api.php",
+            params={
+                "action": "query", "generator": "search",
+                "gsrnamespace": 6, "gsrsearch": query, "gsrlimit": max_results,  # namespace 6 = File
+                "prop": "imageinfo", "iiprop": "url|extmetadata", "iiurlwidth": 400,
+                "format": "json",
+            },
+            headers={"User-Agent": WEB_USER_AGENT},
+            timeout=WEB_SEARCH_TIMEOUT,
+        )
+        resp.raise_for_status()
+        pages = resp.json().get("query", {}).get("pages", {})
+    except (requests.RequestException, json.JSONDecodeError) as e:
+        print(f"  [X] Recherche Wikimedia Commons échouée : {e}")
+        return []
+
+    results = []
+    for page in pages.values():
+        info_list = page.get("imageinfo") or []
+        if not info_list:
+            continue
+        info = info_list[0]
+        meta = info.get("extmetadata") or {}
+        title = page.get("title", "")
+        if title.startswith("File:"):
+            title = title[len("File:"):]
+        description = html_lib.unescape(re.sub(r"<.*?>", "", _wikimedia_meta_value(meta, "ImageDescription")))
+        artist = html_lib.unescape(re.sub(r"<.*?>", "", _wikimedia_meta_value(meta, "Artist")))
+        snippet = ", ".join(p for p in (artist, description) if p)
+        url = info.get("descriptionurl") or info.get("url") or ""
+        if not url:
+            continue
+        results.append({
+            "source": "wikimedia_commons",
+            "title": title,
+            "url": url,
+            "snippet": snippet[:300],
+            "_thumb_url": info.get("thumburl"),
+            "_extmetadata": meta,   # évite un second appel réseau lors de la récupération du contenu
+        })
+    return results
+
+
+def _wikimedia_commons_result_to_text(result: dict) -> str:
+    """Transforme les métadonnées d'un fichier Wikimedia Commons en texte descriptif pour le RAG."""
+    meta = result.get("_extmetadata") or {}
+    lines = [result["title"]]
+    description = _wikimedia_meta_value(meta, "ImageDescription")
+    if description:
+        lines.append(html_lib.unescape(re.sub(r"<.*?>", "", description)))
+    for label, key in [
+        ("Artiste / auteur", "Artist"), ("Date", "DateTimeOriginal"),
+        ("Licence", "LicenseShortName"), ("Crédit", "Credit"),
+    ]:
+        value = _wikimedia_meta_value(meta, key)
+        if value:
+            lines.append(f"{label} : {html_lib.unescape(re.sub(r'<.*?>', '', value))}")
+    return "\n".join(lines)
+
+
 def web_search_all(query: str, sources: tuple = ("wikipedia", "met_museum", "ddgs"),
                     max_results_per_source: int = 5) -> list:
     """
@@ -1911,6 +2431,8 @@ def web_search_all(query: str, sources: tuple = ("wikipedia", "met_museum", "ddg
     dispatch = {
         "wikipedia": lambda: search_wikipedia(query, max_results=max_results_per_source),
         "met_museum": lambda: search_met_museum(query, max_results=max_results_per_source),
+        "artic": lambda: search_artic(query, max_results=max_results_per_source),
+        "wikimedia_commons": lambda: search_wikimedia_commons(query, max_results=max_results_per_source),
         "ddgs": lambda: search_web_ddgs(query, max_results=max_results_per_source),
     }
     seen_urls = set()
@@ -1949,6 +2471,22 @@ def _met_object_to_text(obj: dict) -> str:
     return "\n".join(lines)
 
 
+def _artic_object_to_text(obj: dict) -> str:
+    """Transforme les métadonnées structurées d'une œuvre Art Institute of Chicago en texte descriptif pour le RAG."""
+    lines = [obj.get("title") or "(sans titre)"]
+    if obj.get("artist_display"):
+        lines.append(f"Artiste : {obj['artist_display'].replace(chr(10), ', ')}")
+    for label, key in [
+        ("Date", "date_display"), ("Origine", "place_of_origin"),
+        ("Médium / technique", "medium_display"), ("Dimensions", "dimensions"),
+        ("Département", "department_title"), ("Provenance / crédit", "credit_line"),
+    ]:
+        if obj.get(key):
+            lines.append(f"{label} : {obj[key]}")
+    lines.append(f"Domaine public : {'oui' if obj.get('is_public_domain') else 'non'}")
+    return "\n".join(lines)
+
+
 def fetch_web_content(result: dict, timeout: int = WEB_FETCH_TIMEOUT) -> dict:
     """
     Récupère le texte complet d'un résultat de recherche web, selon sa source :
@@ -1967,6 +2505,15 @@ def fetch_web_content(result: dict, timeout: int = WEB_FETCH_TIMEOUT) -> dict:
         if not obj:
             return {"_error": "Métadonnées Met Museum manquantes."}
         return {"title": result["title"], "text": _met_object_to_text(obj), "url": result["url"]}
+
+    if source == "artic":
+        obj = result.get("_object_data")
+        if not obj:
+            return {"_error": "Métadonnées Art Institute of Chicago manquantes."}
+        return {"title": result["title"], "text": _artic_object_to_text(obj), "url": result["url"]}
+
+    if source == "wikimedia_commons":
+        return {"title": result["title"], "text": _wikimedia_commons_result_to_text(result), "url": result["url"]}
 
     if source == "wikipedia":
         lang = result.get("_lang", WIKIPEDIA_LANG)
@@ -2416,6 +2963,190 @@ Réponds STRICTEMENT avec le titre lui-même : pas de guillemets, pas de point f
 ("Voici un titre :"...), pas de markdown, une seule ligne."""
 
 
+# Marqueurs de fin de réponse : "ARTWORK|Artiste — Titre" (l'expert cite une œuvre -> chercher son image).
+_ARTWORK_MARKER_LINE = re.compile(r"^\s*ARTWORK\|(.*)\s*$", re.MULTILINE)
+
+
+def split_artwork_markers(text: str) -> tuple:
+    """Retire les lignes ARTWORK|... d'une réponse (avant affichage/enregistrement) et renvoie
+    (texte propre, liste d'œuvres [(artiste, titre)]) au maximum 3, dans l'ordre d'apparition.
+    Extraction par régularités uniquement, sans appel LLM supplémentaire."""
+    items, seen = [], set()
+    for m in _ARTWORK_MARKER_LINE.finditer(text):
+        rest = m.group(1)
+        artist, _, title = rest.partition("—")
+        if not title:
+            artist, _, title = rest.partition("–")
+        title = title.strip()
+        if not title:
+            continue
+        key = title.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        items.append((artist.strip(), title))
+        if len(items) >= 3:
+            break
+    clean = _ARTWORK_MARKER_LINE.sub("", text).rstrip()
+    return clean, items
+
+
+def _met_primary_image_url(obj: dict) -> str:
+    """URL de l'image principale d'une œuvre Met Museum (obj = détail API), si elle en a une."""
+    primary = (obj.get("primaryImage") or "").strip()
+    if not primary:
+        return ""
+    if primary.lower().startswith("http"):
+        return primary
+    secondary = str(obj.get("secondaryID") or "").strip()
+    if secondary:
+        return "https://images.metmuseum.org/CRDImages/" + secondary.lower() + "/dp-" + primary + ".jpg"
+    return ""
+
+
+def _aif_primary_image_url(obj: dict, iiif_url: str) -> str:
+    """URL de l'image principale d'une œuvre Art Institute of Chicago (IIIF), si elle en a une."""
+    image_id = str(obj.get("image_id") or "").strip()
+    if image_id:
+        return (iiif_url or "https://www.artic.edu/iiif/2").rstrip("/") + "/" + image_id + "/full/843,/0/default.jpg"
+    return ""
+
+
+def _wiki_rest_image(title: str, lang: str) -> str:
+    """Image principale d'un article Wikipedia (API REST `page/summary`), en haute resolution.
+    Cette API renvoie l'image du SUJET de l'article = le tableau lui-meme, de facon fiable
+    (contrairement a un scraping HTML qui peut retomber sur une icone d'infobox)."""
+    base = "https://" + lang + ".wikipedia.org/"
+    try:
+        s = requests.get(base + "api/rest_v1/page/summary/" + requests.utils.quote(title),
+                         headers={"User-Agent": WEB_USER_AGENT}, timeout=WEB_SEARCH_TIMEOUT)
+        j = s.json()
+    except (requests.RequestException, json.JSONDecodeError, ValueError):
+        return ""
+    return ((j.get("originalimage") or {}).get("source")
+            or (j.get("thumbnail") or {}).get("source") or "")
+
+
+def _wiki_artwork_candidates(query: str, title: str, limit: int = 6) -> list:
+    """Candidats Wikipedia (en puis fr) pour une œuvre. On essaie deux requetes :
+    le titre seul, puis l'artiste + titre, afin de capter l'article de l'œuvre (souvent
+    intitule par son titre, ex. "La Vie (painting)" ou "Family of Saltimbanques") tout en
+    restant pertinent. Pour chaque article trouve, on recupere l'image principale via l'API
+    REST. Le score final (voir _artwork_score) choisira la vraie correspondance."""
+    out, seen_urls = [], set()
+
+    def _collect(t, url, lang):
+        if not url:
+            return
+        url = url.split("?")[0]
+        if url in seen_urls:
+            return
+        seen_urls.add(url)
+        page = "https://" + lang + ".wikipedia.org/wiki/" + requests.utils.quote(t.replace(" ", "_"))
+        out.append({"title": t, "artist": "", "url": url, "page": page,
+                    "src": "Wikipedia (" + lang + ")"})
+
+    q = query if query else title
+    for lang in ("en", "fr"):
+        base = "https://" + lang + ".wikipedia.org/"
+        titles = []
+        try:
+            r = requests.get(base + "w/api.php", params={
+                "action": "query", "list": "search", "srsearch": q,
+                "srlimit": limit, "format": "json",
+            }, headers={"User-Agent": WEB_USER_AGENT}, timeout=WEB_SEARCH_TIMEOUT)
+            titles = [it.get("title") for it in (r.json().get("query") or {}).get("search") or [] if it.get("title")]
+        except (requests.RequestException, json.JSONDecodeError):
+            continue
+        for t in titles:
+            img = _wiki_rest_image(t, lang)
+            _collect(t, img, lang)
+    return out
+
+
+_ARTWORK_STOPWORDS = {
+    "la", "le", "de", "du", "des", "et", "a", "an", "un", "une", "en", "au", "aux",
+    "the", "of", "and", "in", "for", "sur", "sous", "avec", "par", "d", "l",
+}
+
+
+def _artwork_art_tokens(s: str) -> list:
+    import unicodedata as _u
+    s = _u.normalize("NFKD", s.lower())
+    s = "".join(ch for ch in s if not _u.combining(ch))
+    return [w for w in re.split(r"[^a-z0-9]+", s) if len(w) > 1 and w not in _ARTWORK_STOPWORDS]
+
+
+def _artwork_score(req_artist: str, req_title: str, cand: dict) -> float:
+    """Score 0..1 : recouvrement bidirectionnel du titre demande dans le titre candidat.
+    L'artiste est deja utilise dans la requete de recherche (Wikipedia, AIC) ; on ne le
+    redoublit pas ici. Precision * recall (moyenne geometrique) penalise les titres qui
+    ajoutent beaucoup de mots parasites (ex. "Chateau de Vie, Mougins")."""
+    A = set(_artwork_art_tokens(req_title))
+    B = set(_artwork_art_tokens(cand.get("title") or ""))
+    if not A or not B:
+        return 0.0
+    common = len(A & B)
+    if common == 0:
+        return 0.0
+    precision = common / len(A)
+    recall = common / len(B)
+    if A <= B or B <= A:
+        return 1.0
+    return (precision * recall) ** 0.5
+
+
+def search_artwork_image(artist: str, title: str, max_per_source: int = 4,
+                         exclude_urls: Optional[set] = None) -> Optional[dict]:
+    """
+    Cherche une image d'une œuvre précise (artiste + titre) sur internet. Sources dans l'ordre :
+    Wikipedia (en/fr), Art Institute of Chicago (CC0), Wikimedia Commons, puis DuckDuckGo Images.
+
+    Le choix est guidé par un score de similarité titre + artiste (et non par le 1er résultat
+    brut) ; `exclude_urls` exclut des images déjà utilisées afin de ne JAMAIS afficher deux fois
+    le même tableau pour des œuvres différentes. Renvoie None si aucune image fiable n'est trouvée.
+    """
+    query = (artist + " " if artist else "") + title
+    excl = {u.lower() for u in (exclude_urls or set()) if u}
+    candidates = []
+
+    for cand in _wiki_artwork_candidates(query, title, limit=max_per_source):
+        if cand["url"].lower() not in excl:
+            candidates.append(cand)
+
+    for r in search_artic(query, max_results=max_per_source):
+        url = _aif_primary_image_url(r.get("_object_data") or {}, r.get("_iiif_url") or "")
+        if url and url.lower() not in excl:
+            candidates.append({"title": r.get("title") or "",
+                               "artist": (r.get("_object_data") or {}).get("artist_display") or artist,
+                               "url": url, "page": r.get("url") or "https://www.artic.edu/",
+                               "src": "Art Institute of Chicago"})
+
+    for r in search_wikimedia_commons(query, max_results=max_per_source):
+        url = (r.get("_thumb_url") or r.get("url") or "").split("?")[0]
+        if url and url.lower() not in excl:
+            candidates.append({"title": r.get("title") or "", "artist": "",
+                               "url": url, "page": r.get("url") or url, "src": "Wikimedia Commons"})
+
+    candidates.sort(key=lambda x: _artwork_score(artist, title, x), reverse=True)
+    for cand in candidates:
+        if _artwork_score(artist, title, cand) >= 0.25:
+            return {"image_url": cand["url"],
+                    "link_url": cand.get("page") or cand["url"],
+                    "source": cand["src"]}
+
+    if DDGS is not None:
+        try:
+            for r in DDGS().images(query, max_results=4):
+                img = (r.get("image") or "").split("?")[0]
+                if img.lower().endswith((".jpg", ".jpeg", ".png", ".gif", ".webp")) and img.lower() not in excl:
+                    return {"image_url": img, "link_url": r.get("url") or img,
+                            "source": "DuckDuckGo Images"}
+        except Exception as e:
+            print(f"  [X] Recherche d'image DuckDuckGo échouée : {e}")
+    return None
+
+
 def generate_conversation_title(text: str, fallback: Optional[str] = None) -> str:
     """
     Génère un titre synthétique (pas une copie) pour une conversation, via OLLAMA_AUTOTAG_MODEL
@@ -2558,6 +3289,377 @@ def chat_llm(history: list, context_block: str = "", on_token=None, stats: Optio
         return f"[ERREUR] Échec de la génération : {e}"
 
 
+RAG_DECISION_SYSTEM_PROMPT = """Tu évalues si les extraits RAG fournis suffisent pour rédiger un
+prompt d'image ancré dans une réalité artistique précise (technique, matière, courant, artiste).
+
+Réponds STRICTEMENT en JSON, sans aucun texte avant/après, avec EXACTEMENT ces 3 clés — sois
+bref, ce ne sont pas des phrases explicatives :
+
+{
+  "sufficient": true ou false,
+  "next_query": "requête de recherche courte (5-10 mots), vide si sufficient=true",
+  "reason": "5 mots maximum, ex: 'technique du sfumato manquante'"
+}
+
+Ne répète jamais les extraits fournis. Ne développe pas. Une requête suivante doit cibler un
+angle différent de celles déjà tentées (technique, période, artiste comparable...), pas
+reformuler la même chose."""
+
+
+def gather_rag_context_iterative(history: list, top_k: int = TOP_K_DEFAULT,
+                                  max_iterations: int = MAX_RAG_ITERATIONS,
+                                  log: Optional[list] = None) -> list:
+    """
+    Recueil de contexte RAG en plusieurs itérations "thinking" avant la construction finale
+    du prompt (voir generate_image_prompt, appelée ensuite hors mode thinking).
+
+    À chaque itération : le LLM (think=True, OLLAMA_THINKING_MODEL) reçoit la conversation et
+    les chunks déjà accumulés, et rend une décision COURTE (sufficient / next_query / reason,
+    cf. RAG_DECISION_SYSTEM_PROMPT + RAG_DECISION_NUM_PREDICT volontairement petit). Son
+    raisonnement interne (message.thinking côté Ollama) n'est jamais lu ni renvoyé : seule la
+    décision compte.
+
+    Arrêt sur : sufficient=True, OU aucun nouveau chunk (dédoublonné) trouvé à cette itération,
+    OU max_iterations atteint. `log` optionnel : rempli en place avec un résumé par itération
+    (requête utilisée, nb de nouveaux chunks) pour affichage GUI/CLI.
+
+    Retourne la liste finale de chunks dédoublonnés (clé = source_file + hash du texte).
+    """
+    conversation_summary = build_conversation_summary(history)
+    accumulated: list = []
+    seen_keys: set = set()
+    tried_queries: list = []
+
+    def _dedupe_add(new_chunks: list) -> int:
+        added = 0
+        for c in new_chunks:
+            key = (c["metadata"].get("source_file", "?"), hashlib.sha1(c["text"].encode("utf-8")).hexdigest())
+            if key not in seen_keys:
+                seen_keys.add(key)
+                accumulated.append(c)
+                added += 1
+        return added
+
+    # Première recherche : le dernier message utilisateur tel quel.
+    first_query = history[-1]["content"] if history else ""
+    tried_queries.append(first_query)
+    print(f"[...] Recherche RAG initiale : \"{first_query}\"")
+    added = _dedupe_add(search_chunks(first_query, top_k=top_k))
+    print(f"[OK] {added} extrait(s) trouvé(s)" if added else "[!] Aucun extrait trouvé pour la requête initiale")
+
+    for i in range(max_iterations):
+        context_block = build_context_block(accumulated) if accumulated else "(aucun extrait pour l'instant)"
+        user_content = (
+            f"Conversation :\n{conversation_summary}\n\n"
+            f"Requêtes déjà tentées : {tried_queries}\n\n"
+            f"Extraits accumulés :\n{context_block}"
+        )
+        messages = [
+            {"role": "system", "content": RAG_DECISION_SYSTEM_PROMPT},
+            {"role": "user", "content": user_content},
+        ]
+        print(f"[...] Itération thinking {i + 1}/{max_iterations} : évaluation du contexte accumulé "
+              f"({len(accumulated)} extrait(s))...")
+        try:
+            raw = llm_chat(
+                OLLAMA_THINKING_MODEL, messages, json_mode=True, think=True,
+                num_predict=RAG_DECISION_NUM_PREDICT, timeout=OLLAMA_CHAT_TIMEOUT,
+            )
+            decision = json.loads(_extract_json_object(raw))
+        except (requests.RequestException, json.JSONDecodeError, KeyError) as e:
+            hint = (" (contenu vide : le budget de tokens a probablement été consommé par le "
+                    "raisonnement interne avant la sortie JSON — augmente RAG_DECISION_NUM_PREDICT)"
+                    if isinstance(e, json.JSONDecodeError) and "line 1 column 1" in str(e) else "")
+            print(f"[!] Échec du modèle thinking ({e}){hint} — arrêt des itérations, contexte actuel conservé")
+            break  # échec du modèle thinking : on garde ce qu'on a déjà, pas de retry ici
+
+        if log is not None:
+            log.append({"iteration": i + 1, "query": tried_queries[-1],
+                        "reason": decision.get("reason", ""), "n_chunks": len(accumulated)})
+
+        if bool(decision.get("sufficient", False)):
+            reason = decision.get("reason", "")
+            print(f"[OK] Contexte jugé suffisant après {i + 1} itération(s)" + (f" — {reason}" if reason else ""))
+            break
+
+        next_query = (decision.get("next_query") or "").strip()
+        reason = decision.get("reason", "")
+        if not next_query or next_query in tried_queries:
+            print("[!] Aucun nouvel angle de recherche proposé — arrêt des itérations")
+            break  # pas de nouvel angle proposé : inutile d'insister
+
+        print(f"[...] Approfondissement : \"{next_query}\"" + (f" (raison : {reason})" if reason else ""))
+        tried_queries.append(next_query)
+        added = _dedupe_add(search_chunks(next_query, top_k=top_k))
+        if added == 0:
+            print("[!] Aucun nouvel extrait trouvé sur cet angle — arrêt des itérations")
+            break  # rendement décroissant : nouvelle requête mais rien de neuf trouvé
+        print(f"[OK] {added} nouvel(aux) extrait(s) trouvé(s) (total : {len(accumulated)})")
+
+    return accumulated
+
+
+# ============================================================
+# AGENT AUTONOME : DÉTECTION DE LACUNES RAG + PROPOSITION DE SOURCES
+# ============================================================
+#
+# Rôle : au lieu de se contenter de dire "pas assez de résultats" quand la base ne suffit pas,
+# l'agent diagnostique CE QUI manque (quels sous-thèmes précis) et propose des recherches web/
+# muséales ciblées sur ces angles manquants — puis présente les meilleures sources trouvées
+# (avec un résumé, une pertinence estimée, une prévisualisation) pour validation manuelle.
+#
+# Règle de sécurité : agent_investigate() ne fait QUE chercher et proposer ; il n'écrit jamais
+# dans ChromaDB/SQLite. L'intégration effective d'une source validée réutilise ingest_web_result()
+# (déjà utilisée par l'onglet "Web Search"), appelée uniquement sur action explicite de
+# l'utilisateur (bouton "Ingest validated sources" du GUI, ou validation interactive en CLI) —
+# jamais automatiquement à l'issue de l'investigation.
+#
+# Déroulé (voir agent_investigate) :
+#   1. search_chunks() dans ChromaDB avec la question telle quelle.
+#   2. analyze_rag_gap() diagnostique si les extraits actuels suffisent à répondre PRÉCISÉMENT à
+#      la question (pas seulement au sujet général) ; si non, identifie les sous-thèmes manquants
+#      et propose 1-3 requêtes ciblées sur ces angles précis (pas des reformulations vagues).
+#   3. web_search_all() sur ces requêtes (Wikipedia, Met Museum, recherche web), résultats
+#      dédoublonnés par URL et filtrés de ce qui est déjà en base (is_already_ingested).
+#   4. Répétition jusqu'à sufficient=True, plus aucune requête proposée, ou AGENT_MAX_ITERATIONS.
+#   5. score_candidates_relevance() note chaque source candidate ("haute"/"moyenne"/"faible") par
+#      rapport aux sous-thèmes manquants, à partir de son titre/extrait seulement (pas de fetch
+#      complet à ce stade, pour rester rapide).
+
+AGENT_GAP_SYSTEM_PROMPT = """Tu évalues si les extraits déjà présents dans une base de connaissances en
+histoire de l'art suffisent pour répondre PRÉCISÉMENT à la question posée — pas seulement au sujet
+général qu'elle évoque, mais aux angles précis qu'elle contient (technique exacte, période exacte,
+œuvre précise...).
+
+Réponds STRICTEMENT en JSON valide, sans aucun texte avant/après, avec EXACTEMENT ces clés :
+
+{
+  "sufficient": true ou false,
+  "missing_subtopics": ["sous-thème manquant 1", "sous-thème manquant 2"],
+  "search_queries": ["requête ciblée 1", "requête ciblée 2"],
+  "reason": "une phrase courte expliquant le diagnostic"
+}
+
+missing_subtopics : les notions ou angles PRÉCIS qui manquent dans les extraits pour répondre
+complètement (ex: "technique du glacis", "autoportraits tardifs de Rembrandt") — jamais une simple
+reformulation de la question entière. Liste vide si sufficient=true.
+
+search_queries : 1 à 3 requêtes courtes et ciblées (utilisables sur un moteur web et des API
+muséales), chacune visant UN sous-thème manquant précis. Ne répète jamais une requête déjà tentée
+(fournie dans le message utilisateur). Liste vide si sufficient=true.
+
+Sois honnête : si les extraits ne parlent QUE du sujet général sans jamais aborder les angles précis
+de la question, sufficient doit être false même s'il y a beaucoup d'extraits. Ne mets JAMAIS de texte,
+d'explication ou de balise markdown autour du JSON."""
+
+AGENT_RELEVANCE_SYSTEM_PROMPT = """Tu évalues la pertinence de résultats de recherche candidats par
+rapport à des sous-thèmes précis manquants dans une base de connaissances en histoire de l'art. Tu ne
+disposes que du titre et d'un court extrait de chaque candidat (pas du contenu complet de la page).
+
+Pour CHAQUE candidat (identifié par son numéro), donne une pertinence par rapport aux sous-thèmes
+manquants fournis. Réponds STRICTEMENT en JSON valide, sans texte avant/après, sous la forme d'un objet
+dont les clés sont les numéros fournis (en chaînes) :
+
+{
+  "1": {"relevance": "haute", "note": "5 à 10 mots maximum"},
+  "2": {"relevance": "moyenne", "note": "..."}
+}
+
+relevance vaut "haute" (traite directement un des sous-thèmes manquants), "moyenne" (lié au sujet
+général mais probablement pas au sous-thème précis), ou "faible" (hors-sujet ou redondant avec un
+autre candidat). Une entrée par candidat fourni, jamais plus, jamais moins."""
+
+
+def analyze_rag_gap(question: str, chunks: list, tried_queries: Optional[list] = None) -> dict:
+    """
+    Diagnostique si les extraits ChromaDB déjà trouvés (`chunks`) suffisent à répondre précisément
+    à `question`, et si non, identifie les sous-thèmes manquants + propose des requêtes de
+    recherche ciblées (voir AGENT_GAP_SYSTEM_PROMPT).
+
+    En cas d'échec du modèle (Ollama down, JSON invalide...), retombe par prudence sur
+    sufficient=True : mieux vaut répondre avec ce qu'on a déjà que de boucler indéfiniment sur un
+    diagnostic qui échoue systématiquement.
+
+    Retourne {"sufficient": bool, "missing_subtopics": list[str], "search_queries": list[str],
+    "reason": str}.
+    """
+    tried_queries = tried_queries or []
+    context_block = build_context_block(chunks) if chunks else "(aucun extrait trouvé pour l'instant)"
+    # La question est placée en DERNIER (après les extraits, potentiellement volumineux) : si le
+    # prompt dépasse OLLAMA_NUM_CTX, Ollama tronque généralement par le DÉBUT du prompt — une
+    # question placée en tête risquerait alors de disparaître silencieusement, laissant le modèle
+    # "voir" une liste d'extraits sans question et halluciner un diagnostic hors-sujet.
+    user_content = (
+        f"Requêtes déjà tentées (n'en propose pas de nouvelles identiques) : {tried_queries}\n\n"
+        f"Extraits actuellement disponibles dans la base :\n{context_block}\n\n"
+        f"Question à évaluer : {question}"
+    )
+    messages = [
+        {"role": "system", "content": AGENT_GAP_SYSTEM_PROMPT},
+        {"role": "user", "content": user_content},
+    ]
+
+    try:
+        raw = llm_chat(
+            OLLAMA_THINKING_MODEL, messages, json_mode=True, think=True,
+            num_predict=RAG_DECISION_NUM_PREDICT, timeout=OLLAMA_CHAT_TIMEOUT,
+        )
+        data = json.loads(_extract_json_object(raw))
+    except (requests.RequestException, json.JSONDecodeError, KeyError) as e:
+        return {
+            "sufficient": True, "missing_subtopics": [], "search_queries": [],
+            "reason": f"diagnostic de lacune impossible ({e}), arrêt par prudence",
+        }
+
+    missing = [str(x).strip() for x in (data.get("missing_subtopics") or []) if str(x).strip()][:6]
+    queries = [str(x).strip() for x in (data.get("search_queries") or []) if str(x).strip()][:3]
+    queries = [q for q in queries if q not in tried_queries]
+    return {
+        "sufficient": bool(data.get("sufficient", True)),
+        "missing_subtopics": missing,
+        "search_queries": queries,
+        "reason": str(data.get("reason", "")).strip(),
+    }
+
+
+def score_candidates_relevance(missing_subtopics: list, candidates: list) -> dict:
+    """
+    Note chaque résultat candidat (liste de dicts issus de web_search_all) par rapport aux
+    sous-thèmes manquants, à partir de son titre/extrait seulement. Retourne un dict {str(index
+    1-based): {"relevance": str, "note": str}} — vide en cas d'échec ou de liste vide (l'appelant
+    doit alors afficher les candidats sans badge de pertinence plutôt que planter).
+    """
+    if not candidates:
+        return {}
+    items_desc = "\n".join(
+        f"{i}. [{c.get('source', '?')}] {c.get('title', '?')} — {(c.get('snippet') or '')[:200]}"
+        for i, c in enumerate(candidates, start=1)
+    )
+    user_content = f"Sous-thèmes manquants : {missing_subtopics or ['(aucun précisé)']}\n\nCandidats :\n{items_desc}"
+    messages = [
+        {"role": "system", "content": AGENT_RELEVANCE_SYSTEM_PROMPT},
+        {"role": "user", "content": user_content},
+    ]
+    try:
+        raw = llm_chat(OLLAMA_AUTOTAG_MODEL, messages, json_mode=True, timeout=OLLAMA_CHAT_TIMEOUT, num_predict=1500)
+        data = json.loads(_extract_json_object(raw))
+        return data if isinstance(data, dict) else {}
+    except (requests.RequestException, json.JSONDecodeError, KeyError):
+        return {}
+
+
+def agent_investigate(question: str, top_k: int = TOP_K_DEFAULT, max_iterations: int = AGENT_MAX_ITERATIONS,
+                       sources: tuple = ("wikipedia", "met_museum", "ddgs"),
+                       max_results_per_source: int = AGENT_CANDIDATES_PER_QUERY,
+                       log: Optional[list] = None) -> dict:
+    """
+    Point d'entrée du rôle "détection de lacunes" de l'agent. Ne modifie JAMAIS la base de
+    connaissances (voir l'en-tête de section ci-dessus) : cherche dans ChromaDB, diagnostique,
+    cherche sur le web/les musées si besoin, note la pertinence des candidats, et retourne le tout
+    pour revue et validation manuelle (GUI : onglet "Agent" ; CLI : commande `agent`).
+
+    `log` optionnel : rempli en place avec un résumé par itération (sufficient, sous-thèmes
+    manquants, raison) pour affichage GUI/CLI, en plus du dict retourné.
+
+    Retourne :
+        {
+          "chunks": [...],              # extraits ChromaDB accumulés (question + requêtes ciblées)
+          "sufficient": bool,           # dernier diagnostic
+          "missing_subtopics": [...],   # derniers sous-thèmes identifiés comme manquants
+          "reason": str,
+          "iterations": [...],          # historique des itérations de diagnostic
+          "candidates": [...],          # sources web candidates, enrichies de _relevance/_relevance_note
+        }
+    """
+    sqlite_conn = init_sqlite(DB_PATH)  # lecture seule ici : is_already_ingested() uniquement
+    tried_queries: list = []
+    accumulated: list = []
+    seen_chunk_keys: set = set()
+    candidates: list = []
+    seen_urls: set = set()
+
+    def _dedupe_add_chunks(new_chunks: list) -> int:
+        added = 0
+        for c in new_chunks:
+            key = (c["metadata"].get("source_file", "?"), hashlib.sha1(c["text"].encode("utf-8")).hexdigest())
+            if key not in seen_chunk_keys:
+                seen_chunk_keys.add(key)
+                accumulated.append(c)
+                added += 1
+        return added
+
+    tried_queries.append(question)
+    print(f"[agent] Recherche locale initiale : \"{question}\"")
+    added = _dedupe_add_chunks(search_chunks(question, top_k=top_k))
+    print(f"[agent] {added} extrait(s) trouvé(s) dans la base" if added else "[agent] Aucun extrait local trouvé")
+
+    last_gap = {"sufficient": True, "missing_subtopics": [], "search_queries": [], "reason": ""}
+
+    for i in range(max_iterations):
+        print(f"[agent] Diagnostic de lacune {i + 1}/{max_iterations} ({len(accumulated)} extrait(s) accumulé(s))...")
+        gap = analyze_rag_gap(question, accumulated, tried_queries=tried_queries)
+        last_gap = gap
+        if log is not None:
+            log.append({
+                "iteration": i + 1, "sufficient": gap["sufficient"],
+                "missing_subtopics": gap["missing_subtopics"], "reason": gap["reason"],
+            })
+
+        if gap["sufficient"]:
+            print("[agent] Base jugée suffisante" + (f" — {gap['reason']}" if gap["reason"] else ""))
+            break
+
+        if gap["missing_subtopics"]:
+            print(f"[agent] Sous-thèmes manquants identifiés : {', '.join(gap['missing_subtopics'])}")
+        if gap["reason"]:
+            print(f"[agent] Raison : {gap['reason']}")
+        if not gap["search_queries"]:
+            print("[agent] Aucune nouvelle piste de recherche proposée — arrêt des itérations")
+            break
+
+        found_any_candidate = False
+        for q in gap["search_queries"]:
+            tried_queries.append(q)
+            print(f"[agent] Recherche ciblée (web/musées) : \"{q}\"")
+            web_results = web_search_all(q, sources=tuple(sources), max_results_per_source=max_results_per_source)
+            for result in web_results:
+                if result["url"] in seen_urls:
+                    continue
+                seen_urls.add(result["url"])
+                if is_already_ingested(sqlite_conn, result["url"]):
+                    continue  # déjà dans la base : inutile de le reproposer à l'utilisateur
+                result["_query"] = q
+                result["_subtopics"] = list(gap["missing_subtopics"])
+                candidates.append(result)
+                found_any_candidate = True
+
+            # La requête ciblée peut aussi remonter des extraits déjà en base mais pas trouvés
+            # par la question brute initiale (formulation différente).
+            local_added = _dedupe_add_chunks(search_chunks(q, top_k=top_k))
+            if local_added:
+                print(f"[agent] +{local_added} extrait(s) local(aux) supplémentaire(s) via \"{q}\"")
+
+        if not found_any_candidate:
+            print("[agent] Aucun nouveau résultat web candidat pour cette itération")
+
+    if candidates:
+        print(f"[agent] Évaluation de la pertinence de {len(candidates)} source(s) candidate(s)...")
+        scores = score_candidates_relevance(last_gap["missing_subtopics"], candidates)
+        for i, c in enumerate(candidates, start=1):
+            s = scores.get(str(i)) or {}
+            c["_relevance"] = s.get("relevance", "?")
+            c["_relevance_note"] = s.get("note", "")
+
+    return {
+        "chunks": accumulated,
+        "sufficient": last_gap["sufficient"],
+        "missing_subtopics": last_gap["missing_subtopics"],
+        "reason": last_gap["reason"],
+        "iterations": log or [],
+        "candidates": candidates,
+    }
+
+
 def generate_image_prompt(history: list, chunks: list, stats: Optional[dict] = None) -> dict:
     """
     Génère un prompt JSON structuré (les 10 clés d'IMAGE_PROMPT_JSON_KEYS) pour IA générative
@@ -2639,7 +3741,8 @@ def process_chat_turn(history: list, top_k: int = TOP_K_DEFAULT, force_image_pro
     Point d'entrée unique pour traiter un tour de conversation (history[-1] est le message
     utilisateur courant). Utilisé à la fois par le CLI (`chat`) et par le GUI (onglet "Discussion").
 
-    Enchaîne : route_message() -> search_chunks() si besoin -> chat_llm() ou generate_image_prompt().
+    Enchaîne : route_message() -> search_chunks() (chat) ou gather_rag_context_iterative()
+    (prompt image, plusieurs itérations en mode thinking) -> chat_llm() ou generate_image_prompt().
 
     force_image_prompt : permet de forcer la génération d'un prompt JSON même si le routeur ne l'a
     pas détecté (utile pour un bouton dédié dans le GUI plutôt que de compter uniquement sur la
@@ -2648,20 +3751,25 @@ def process_chat_turn(history: list, top_k: int = TOP_K_DEFAULT, force_image_pro
     Retourne :
         {"kind": "text", "content": str, "chunks": list, "route": dict}
         ou
-        {"kind": "image_prompt", "content": dict (10 clés + éventuel _error/_warning), "chunks": list, "route": dict}
+        {"kind": "image_prompt", "content": dict (10 clés + éventuel _error/_warning), "chunks": list,
+         "route": dict, "rag_log": list}
     """
     route = route_message(history)
     if force_image_prompt:
         route["wants_image_prompt"] = True
         route["art_related"] = True
 
+    if route["wants_image_prompt"]:
+        # Recueil itératif (thinking) : plusieurs recherches ciblées avant la construction finale
+        # du prompt, au lieu d'une unique recherche sur route["search_query"].
+        rag_log: list = []
+        chunks = gather_rag_context_iterative(history, top_k=top_k, log=rag_log)
+        result = generate_image_prompt(history, chunks, stats=stats)
+        return {"kind": "image_prompt", "content": result, "chunks": chunks, "route": route, "rag_log": rag_log}
+
     chunks = []
     if route["art_related"]:
         chunks = search_chunks(route["search_query"] or history[-1]["content"], top_k=top_k)
-
-    if route["wants_image_prompt"]:
-        result = generate_image_prompt(history, chunks, stats=stats)
-        return {"kind": "image_prompt", "content": result, "chunks": chunks, "route": route}
 
     context_block = build_context_block(chunks) if chunks else ""
     answer = chat_llm(history, context_block=context_block, on_token=on_token, stats=stats)
@@ -2679,6 +3787,7 @@ def launch_gui():
     try:
         import customtkinter as ctk
         import tkinter.filedialog as filedialog
+        import tkinter.messagebox as messagebox
     except ImportError:
         print("[ERREUR] customtkinter n'est pas installé : pip install customtkinter --break-system-packages")
         sys.exit(1)
@@ -2737,6 +3846,13 @@ def launch_gui():
             self.current_conversation_id: Optional[str] = None  # None tant qu'aucun message n'a été envoyé
             self.web_results: list = []          # derniers résultats de recherche web (dicts)
             self.web_result_vars: list = []      # BooleanVar parallèle à web_results (sélection pour ingestion)
+            self._tag_comboboxes: dict = {}      # field ("courant"/"artiste"/...) -> liste de CTkComboBox à tenir à jour
+
+            # --- Agent autonome (détection de lacunes RAG, onglet "Agent") ---
+            self.agent_question: str = ""        # dernière question investiguée (pour le bouton "Answer")
+            self.agent_investigation: dict = {}   # dernier résultat de agent_investigate()
+            self.agent_candidates: list = []      # sources web candidates proposées par l'agent
+            self.agent_candidate_vars: list = []  # BooleanVar parallèle à agent_candidates (validation)
 
             # --- Analyse d'œuvre en lot (répertoire d'images) ---
             self.batch_image_files: list = []                     # images trouvées dans le répertoire choisi
@@ -2763,19 +3879,25 @@ def launch_gui():
             self.tabview = ctk.CTkTabview(self)
             self.tabview.grid(row=1, column=0, padx=20, pady=10, sticky="nsew")
             tab_documents = self.tabview.add("Documents")
+            tab_library = self.tabview.add("Library")
             tab_analyse = self.tabview.add("Artwork Analysis")
             tab_recherche = self.tabview.add("Chat")
             tab_websearch = self.tabview.add("Web Search")
+            tab_agent = self.tabview.add("Agent")
             tab_parametres = self.tabview.add("Settings")
             tab_documents.grid_columnconfigure(0, weight=1)
+            tab_library.grid_columnconfigure(0, weight=1)
             tab_analyse.grid_columnconfigure(0, weight=1)
             tab_recherche.grid_columnconfigure(0, weight=1)
+            tab_agent.grid_columnconfigure(0, weight=1)
             tab_parametres.grid_columnconfigure(0, weight=1)
 
             self._build_documents_tab(tab_documents)
+            self._build_library_tab(tab_library)
             self._build_analysis_tab(tab_analyse)
             self._build_recherche_tab(tab_recherche)
             self._build_websearch_tab(tab_websearch)
+            self._build_agent_tab(tab_agent)
             self._build_settings_tab(tab_parametres)
 
             # --- Zone de log (partagée entre les onglets) ---
@@ -2845,10 +3967,10 @@ def launch_gui():
                 font=FONT_LABEL,
             ).grid(row=0, column=0, columnspan=4, padx=15, pady=(15, 10), sticky="w")
 
-            self.entry_courant = self._labeled_entry(meta_frame, "Art movement", row=1, col=0)
-            self.entry_artiste = self._labeled_entry(meta_frame, "Artist", row=1, col=1)
-            self.entry_periode = self._labeled_entry(meta_frame, "Period", row=1, col=2)
-            self.entry_technique = self._labeled_entry(meta_frame, "Technique", row=1, col=3)
+            self.entry_courant = self._labeled_entry(meta_frame, "Art movement", row=1, col=0, tag_field="courant")
+            self.entry_artiste = self._labeled_entry(meta_frame, "Artist", row=1, col=1, tag_field="artiste")
+            self.entry_periode = self._labeled_entry(meta_frame, "Period", row=1, col=2, tag_field="periode")
+            self.entry_technique = self._labeled_entry(meta_frame, "Technique", row=1, col=3, tag_field="technique")
 
             # --- Réglages d'auto-tagging pour CE lancement (adaptés au livre/texte en cours) ---
             autotag_settings_row = ctk.CTkFrame(meta_frame, fg_color="transparent")
@@ -2915,6 +4037,277 @@ def launch_gui():
             self.btn_run.grid(row=2, column=0, pady=(5, 10), sticky="e")
 
         # --------------------------------------------------------
+        # ONGLET LIBRARY (vue d'ensemble + maintenance de la base)
+        # --------------------------------------------------------
+
+        def _build_library_tab(self, parent):
+            parent.grid_rowconfigure(2, weight=1)
+
+            # --- Stats globales ---
+            stats_frame = ctk.CTkFrame(parent)
+            stats_frame.grid(row=0, column=0, padx=0, pady=(10, 10), sticky="ew")
+            stats_frame.grid_columnconfigure(0, weight=1)
+
+            self.library_stats_label = ctk.CTkLabel(
+                stats_frame, text="Loading knowledge base...", font=FONT_LABEL, anchor="w", justify="left"
+            )
+            self.library_stats_label.grid(row=0, column=0, padx=15, pady=(15, 5), sticky="ew")
+
+            self.library_breakdown_label = ctk.CTkLabel(
+                stats_frame, text="", font=("Segoe UI", 11), text_color="gray60",
+                anchor="w", justify="left", wraplength=700,
+            )
+            self.library_breakdown_label.grid(row=1, column=0, padx=15, pady=(0, 15), sticky="ew")
+
+            # --- Barre d'actions ---
+            actions_frame = ctk.CTkFrame(parent, fg_color="transparent")
+            actions_frame.grid(row=1, column=0, padx=0, pady=(0, 10), sticky="ew")
+
+            ctk.CTkLabel(actions_frame, text="Sort by:", font=("Segoe UI", 11)).pack(side="left", padx=(0, 5))
+            self.LIBRARY_SORT_LABELS = {
+                "Most recent": "recent",
+                "Name": "name",
+                "Chunk count": "chunks",
+            }
+            self.option_library_sort = ctk.CTkOptionMenu(
+                actions_frame, values=list(self.LIBRARY_SORT_LABELS.keys()),
+                command=lambda _choice: self._refresh_library(), width=160,
+            )
+            self.option_library_sort.set("Most recent")
+            self.option_library_sort.pack(side="left")
+
+            self.btn_library_integrity = ctk.CTkButton(
+                actions_frame, text="Check integrity", width=140,
+                fg_color="gray30", hover_color="gray20",
+                command=self._start_library_integrity_check,
+            )
+            self.btn_library_integrity.pack(side="right", padx=(5, 15))
+
+            self.btn_library_duplicates = ctk.CTkButton(
+                actions_frame, text="Find near-duplicates", width=160,
+                fg_color="gray30", hover_color="gray20",
+                command=self._start_library_duplicates_check,
+            )
+            self.btn_library_duplicates.pack(side="right", padx=(5, 5))
+
+            ctk.CTkButton(
+                actions_frame, text="Refresh", width=100,
+                fg_color="gray30", hover_color="gray20",
+                command=self._refresh_library,
+            ).pack(side="right", padx=(5, 5))
+
+            # --- Liste des sources ingérées ---
+            self.library_sources_scroll = ctk.CTkScrollableFrame(parent, fg_color="transparent")
+            self.library_sources_scroll.grid(row=2, column=0, padx=0, pady=(0, 10), sticky="nsew")
+            self.library_sources_scroll.grid_columnconfigure(0, weight=1)
+
+            self._refresh_library()
+
+        def _refresh_library(self):
+            """Recharge les stats globales et la liste des sources depuis la base (self.history_conn
+            pointe vers le même fichier SQLite que les chunks, pas seulement l'historique de chat)."""
+            try:
+                stats = get_knowledge_base_stats(self.history_conn)
+            except Exception as e:
+                self._append_log(f"[!] Failed to read knowledge base stats: {e}")
+                return
+
+            self.library_stats_label.configure(
+                text=f"{stats['total_sources']} source(s)  ·  {stats['total_chunks']} chunk(s) in the knowledge base"
+            )
+
+            def _fmt(entries, label):
+                if not entries:
+                    return f"{label}: —"
+                parts = ", ".join(f"{e['value']} ({e['count']})" for e in entries[:5])
+                return f"{label}: {parts}"
+
+            breakdown = "     |     ".join([
+                _fmt(stats["by_courant"], "Top movements"),
+                _fmt(stats["by_artiste"], "Top artists"),
+            ])
+            self.library_breakdown_label.configure(text=breakdown)
+
+            sort_key = self.LIBRARY_SORT_LABELS.get(self.option_library_sort.get(), "recent")
+            try:
+                sources = list_ingested_sources(self.history_conn, sort=sort_key)
+            except Exception as e:
+                self._append_log(f"[!] Failed to list sources: {e}")
+                sources = []
+            self._populate_library_sources(sources)
+
+        def _format_library_source_label(self, source: dict) -> str:
+            """Libellé lisible : distingue les analyses d'œuvres (source_file =
+            'analyse::artiste::oeuvre', voir ingest_artwork_analysis) des documents classiques,
+            dont le nom de fichier d'origine est déjà parlant tel quel."""
+            source_file = source["source_file"]
+            if source_file.startswith("analyse::"):
+                parts = source_file.split("::", 2)
+                artiste = parts[1] if len(parts) > 1 else ""
+                oeuvre = parts[2] if len(parts) > 2 else ""
+                label = " — ".join(p for p in (artiste, oeuvre) if p and p != "inconnu")
+                return f"Artwork analysis: {label or source_file}"
+            return source_file
+
+        def _populate_library_sources(self, sources: list):
+            for widget in self.library_sources_scroll.winfo_children():
+                widget.destroy()
+
+            if not sources:
+                ctk.CTkLabel(
+                    self.library_sources_scroll, text="No source ingested yet.", font=("Segoe UI", 11)
+                ).grid(row=0, column=0, sticky="w", padx=5, pady=5)
+                return
+
+            for i, source in enumerate(sources):
+                row_frame = ctk.CTkFrame(self.library_sources_scroll)
+                row_frame.grid(row=i, column=0, sticky="ew", pady=4, padx=2)
+                row_frame.grid_columnconfigure(0, weight=1)
+
+                ctk.CTkLabel(
+                    row_frame, text=self._format_library_source_label(source), font=FONT_LABEL,
+                    anchor="w", justify="left", wraplength=560,
+                ).grid(row=0, column=0, sticky="ew", padx=(15, 5), pady=(10, 0))
+
+                info_parts = [f"{source['nb_chunks']} chunk(s)"]
+                if source["updated_at"]:
+                    info_parts.append(f"updated {source['updated_at']}")
+                tags = [t for t in (source["courants"] + source["artistes"] + source["techniques"]) if t]
+                if tags:
+                    info_parts.append(", ".join(tags[:6]))
+                ctk.CTkLabel(
+                    row_frame, text="  ·  ".join(info_parts), font=("Segoe UI", 10), text_color="gray60",
+                    anchor="w", justify="left", wraplength=560,
+                ).grid(row=1, column=0, sticky="ew", padx=(15, 5), pady=(0, 10))
+
+                ctk.CTkButton(
+                    row_frame, text="Delete", width=90, height=28,
+                    fg_color="#8B2635", hover_color="#6b1d29",
+                    command=lambda s=source["source_file"]: self._start_library_delete(s),
+                ).grid(row=0, column=1, rowspan=2, padx=(5, 15), pady=8)
+
+        def _start_library_delete(self, source_file: str):
+            if self.is_running:
+                self._append_log("[!] Another operation is already running.")
+                return
+            if not messagebox.askyesno(
+                "Delete source",
+                f"Delete all chunks for:\n\n{source_file}\n\nThis cannot be undone.",
+            ):
+                return
+
+            self.active_job = "library_delete"
+            self.is_running = True
+            self.btn_library_integrity.configure(state="disabled")
+            self.progress_bar.start()
+            self.status_label.configure(text=f"Deleting {source_file}...")
+
+            self.worker_thread = threading.Thread(
+                target=self._run_library_delete_worker, args=(source_file,), daemon=True
+            )
+            self.worker_thread.start()
+
+        def _run_library_delete_worker(self, source_file: str):
+            writer = QueueWriter(self.log_queue)
+            try:
+                with contextlib.redirect_stdout(writer):
+                    sqlite_conn = init_sqlite(DB_PATH)
+                    chroma_collection = init_chroma()
+                    delete_source_file(sqlite_conn, chroma_collection, source_file)
+                    print(f"[OK] Deleted: {source_file}")
+            except Exception as e:
+                self.log_queue.put(f"[FATAL ERROR] {e}")
+
+        def _start_library_integrity_check(self):
+            if self.is_running:
+                self._append_log("[!] Another operation is already running.")
+                return
+
+            self.active_job = "library_integrity"
+            self.is_running = True
+            self.btn_library_integrity.configure(state="disabled", text="Checking...")
+            self.progress_bar.start()
+            self.status_label.configure(text="Checking database integrity...")
+
+            self.worker_thread = threading.Thread(target=self._run_library_integrity_worker, daemon=True)
+            self.worker_thread.start()
+
+        def _run_library_integrity_worker(self):
+            writer = QueueWriter(self.log_queue)
+            try:
+                with contextlib.redirect_stdout(writer):
+                    print("=== Checking database integrity (SQLite <-> ChromaDB) ===")
+                    sqlite_conn = init_sqlite(DB_PATH)
+                    chroma_collection = init_chroma()
+
+                    def _progress(source_file, i, total):
+                        print(f"[{i}/{total}] {source_file}")
+
+                    report = check_database_integrity(sqlite_conn, chroma_collection, progress_callback=_progress)
+
+                    print("\n=== Integrity check complete ===")
+                    print(f"Sources checked : {report['sources_checked']}")
+                    print(f"Vectors repaired: {report['vectors_repaired']}")
+                    print(f"Orphans removed : {report['orphans_removed']}")
+                    if report["errors"]:
+                        print(f"Errors ({len(report['errors'])}):")
+                        for err in report["errors"]:
+                            print(f"  - {err}")
+            except Exception as e:
+                self.log_queue.put(f"[FATAL ERROR] {e}")
+
+        def _start_library_duplicates_check(self):
+            if self.is_running:
+                self._append_log("[!] Another operation is already running.")
+                return
+
+            self.active_job = "library_duplicates"
+            self.is_running = True
+            self.btn_library_duplicates.configure(state="disabled", text="Searching...")
+            self.progress_bar.start()
+            self.status_label.configure(text="Searching for near-duplicate chunks...")
+
+            self.worker_thread = threading.Thread(target=self._run_library_duplicates_worker, daemon=True)
+            self.worker_thread.start()
+
+        def _run_library_duplicates_worker(self):
+            writer = QueueWriter(self.log_queue)
+            try:
+                with contextlib.redirect_stdout(writer):
+                    print("=== Searching for near-duplicate chunks (embedding cosine similarity) ===")
+                    sqlite_conn = init_sqlite(DB_PATH)
+                    chroma_collection = init_chroma()
+
+                    def _progress(i, total):
+                        if total:
+                            print(f"[...] Comparing embeddings: {i}/{total}")
+
+                    try:
+                        pairs = find_near_duplicate_chunks(
+                            sqlite_conn, chroma_collection, progress_callback=_progress
+                        )
+                    except ValueError as e:
+                        print(f"[!] {e}")
+                        return
+
+                    if not pairs:
+                        print("No near-duplicates found above the similarity threshold (cross-source only).")
+                        return
+
+                    print(f"\n=== {len(pairs)} near-duplicate pair(s) found ===")
+                    shown = pairs[:30]
+                    for p in shown:
+                        a, b, sim = p["chunk_a"], p["chunk_b"], p["similarity"]
+                        print(f"\n[{sim:.1%} similar] {a['source_file']} (chunk {a['chunk_index']})  <->  "
+                              f"{b['source_file']} (chunk {b['chunk_index']})")
+                        preview = a["text"].strip().replace("\n", " ")[:100]
+                        print(f"    \"{preview}...\"")
+                    if len(pairs) > len(shown):
+                        print(f"\n... and {len(pairs) - len(shown)} more pair(s) (showing the 30 most similar).")
+            except Exception as e:
+                self.log_queue.put(f"[FATAL ERROR] {e}")
+
+        # --------------------------------------------------------
         # ONGLET ANALYSE D'ŒUVRE
         # --------------------------------------------------------
 
@@ -2975,11 +4368,11 @@ def launch_gui():
                 font=FONT_LABEL,
             ).grid(row=0, column=0, columnspan=4, padx=15, pady=(15, 10), sticky="w")
 
-            self.entry_artiste_a = self._labeled_entry(meta_frame, "Artist", row=1, col=0)
-            self.entry_oeuvre_a = self._labeled_entry(meta_frame, "Artwork (title)", row=1, col=1)
-            self.entry_courant_a = self._labeled_entry(meta_frame, "Art movement", row=1, col=2)
-            self.entry_periode_a = self._labeled_entry(meta_frame, "Period", row=1, col=3)
-            self.entry_technique_a = self._labeled_entry(meta_frame, "Technique", row=2, col=0)
+            self.entry_artiste_a = self._labeled_entry(meta_frame, "Artist's name", row=1, col=0, tag_field="artiste")
+            self.entry_oeuvre_a = self._labeled_entry(meta_frame, "Artwork (title)", row=1, col=1, tag_field="oeuvre")
+            self.entry_courant_a = self._labeled_entry(meta_frame, "Art movement", row=1, col=2, tag_field="courant")
+            self.entry_periode_a = self._labeled_entry(meta_frame, "Period", row=1, col=3, tag_field="periode")
+            self.entry_technique_a = self._labeled_entry(meta_frame, "Technique", row=2, col=0, tag_field="technique")
 
             # --- 3. Analyse : mode de génération + bouton "générer" côte à côte, puis le texte ---
             text_frame = ctk.CTkFrame(scroll)
@@ -3095,6 +4488,15 @@ def launch_gui():
                 font=("Segoe UI", 9), text_color="gray60",
             ).pack(side="left", padx=(8, 0))
 
+            artist_row = ctk.CTkFrame(options_frame, fg_color="transparent")
+            artist_row.grid(row=3, column=0, padx=15, pady=(8, 15), sticky="ew")
+            ctk.CTkLabel(
+                artist_row, text="Artist's name (applied to every image in the folder):",
+                font=("Segoe UI", 10), text_color="gray70",
+            ).pack(side="left", padx=(0, 8))
+            self.batch_artiste_entry = ctk.CTkEntry(artist_row, width=260)
+            self.batch_artiste_entry.pack(side="left", fill="x", expand=True)
+
             # --- 3. Lancement ---
             start_frame = ctk.CTkFrame(scroll, fg_color="transparent")
             start_frame.grid(row=2, column=0, padx=0, pady=(0, 10), sticky="ew")
@@ -3145,9 +4547,27 @@ def launch_gui():
                 chat_frame, text="Chat with the graphic arts expert", font=FONT_LABEL
             ).grid(row=0, column=0, padx=15, pady=(15, 5), sticky="w")
 
+            self._recherche_tab = parent
             self.chat_box = ctk.CTkTextbox(chat_frame, font=FONT_LOG, wrap="word")
             self.chat_box.grid(row=1, column=0, padx=15, pady=(0, 15), sticky="nsew")
             self.chat_box.configure(state="disabled")
+
+            # --- Tags de mise en forme markdown légère pour le chat (## titres, **gras**,
+            #     *italique*, `code`, listes à puces) — silencieux si non disponibles ---
+            try:
+                self.chat_box.tag_config("md_bold", foreground="#E8F0FE", spacing1=1)
+                self.chat_box.tag_config("md_italic", foreground="#C9D6EC", underline=True)
+                self.chat_box.tag_config("md_h", foreground="#9CDCFE",
+                                           background="#24344A", spacing3=10)
+                self.chat_box.tag_config("md_li", lmargin1=26, lmargin2=42)
+                self.chat_box.tag_config("md_code", foreground="#E0A87E", background="#2C2C33")
+                self._md_tags_ready = True
+            except Exception as _tag_err:
+                self._md_tags_ready = False
+                self._append_log(f"[!] Tags de mise en forme indisponibles (chat en texte brut) : {_tag_err}")
+
+            # --- Zone d'illustrations : images des œuvres citées dans la réponse ---
+            self._chat_artwork_widgets = []
 
             # --- Éléments détectés dans la dernière réponse (liste -> requêtes de recherche web) ---
             self.chat_items_frame = ctk.CTkFrame(parent)
@@ -3187,6 +4607,14 @@ def launch_gui():
                 variable=self.var_force_image_prompt,
                 font=("Segoe UI", 10),
             ).grid(row=1, column=0, padx=15, pady=(0, 15), sticky="w")
+
+            self.var_auto_artwork_images = ctk.BooleanVar(value=True)
+            ctk.CTkCheckBox(
+                input_frame,
+                text="Auto-illustrate cited artworks (image search on the web)",
+                variable=self.var_auto_artwork_images,
+                font=("Segoe UI", 10),
+            ).grid(row=2, column=0, columnspan=2, padx=15, pady=(0, 15), sticky="w")
 
             self.btn_history = ctk.CTkButton(
                 input_frame, text="History", font=FONT_LABEL, height=35, width=120,
@@ -3276,21 +4704,14 @@ def launch_gui():
                         route["wants_image_prompt"] = True
                         route["art_related"] = True
 
-                    chunks = []
-                    if route["art_related"]:
-                        print(f"[...] Art-related topic detected -> RAG search: \"{route['search_query']}\"")
-                        chunks = search_chunks(
-                            route["search_query"] or history_snapshot[-1]["content"], top_k=TOP_K_DEFAULT
-                        )
-                        print(f"[OK] {len(chunks)} excerpt(s) found" if chunks
-                              else "[!] No relevant excerpt found, answering from general expertise")
-                    else:
-                        print("[...] Message outside the art domain, no RAG search for this turn")
-
                     stats = {}
                     self.result_queue.put(("assistant_start", None))
 
                     if route["wants_image_prompt"]:
+                        # Recueil itératif (thinking) : plusieurs recherches ciblées avant la
+                        # construction finale du prompt (logs [...]/[OK]/[!] émis par la fonction
+                        # elle-même, capturés ici via redirect_stdout comme les autres logs GUI).
+                        chunks = gather_rag_context_iterative(history_snapshot, top_k=TOP_K_DEFAULT)
                         print("[...] Generating structured image prompt (JSON, 10 keys)...")
                         result = generate_image_prompt(history_snapshot, chunks, stats=stats)
                         if "_error" in result:
@@ -3304,20 +4725,42 @@ def launch_gui():
                         add_conversation_message(self.history_conn, self.current_conversation_id, "assistant", text)
                         self.result_queue.put(("chat_list_items", []))
                     else:
+                        chunks = []
+                        if route["art_related"]:
+                            print(f"[...] Art-related topic detected -> RAG search: \"{route['search_query']}\"")
+                            chunks = search_chunks(
+                                route["search_query"] or history_snapshot[-1]["content"], top_k=TOP_K_DEFAULT
+                            )
+                            print(f"[OK] {len(chunks)} excerpt(s) found" if chunks
+                                  else "[!] No relevant excerpt found, answering from general expertise")
+                        else:
+                            print("[...] Message outside the art domain, no RAG search for this turn")
+
                         context_block = build_context_block(chunks) if chunks else ""
                         full_answer = chat_llm(
                             history_snapshot, context_block=context_block,
                             on_token=lambda tok: self.result_queue.put(("token", tok)),
                             stats=stats,
                         )
-                        self.chat_history.append({"role": "assistant", "content": full_answer})
+                        # Retrait des marqueurs ARTWORK|... : ils alimentent la recherche d'images,
+                        # seul le texte propre est affiché/enregistré dans l'historique.
+                        clean_answer, artwork_items = split_artwork_markers(full_answer)
+                        if artwork_items:
+                            print(f"[i] {len(artwork_items)} artwork(s) referenced in the response -> looking for an image online...")
+                        self.chat_history.append({"role": "assistant", "content": clean_answer})
                         add_conversation_message(
-                            self.history_conn, self.current_conversation_id, "assistant", full_answer
+                            self.history_conn, self.current_conversation_id, "assistant", clean_answer
                         )
-                        list_items = extract_list_items(full_answer)
+                        list_items = extract_list_items(clean_answer)
                         if list_items:
                             print(f"[i] {len(list_items)} list item(s) detected in the response")
                         self.result_queue.put(("chat_list_items", list_items))
+                        if artwork_items and self.var_auto_artwork_images.get():
+                            self.result_queue.put(("chat_artwork_start", artwork_items))
+                            threading.Thread(
+                                target=self._run_chat_artworks_worker, args=(artwork_items,),
+                                daemon=True,
+                            ).start()
 
                     self.result_queue.put(("assistant_end", None))
                     print(format_llm_stats(stats))
@@ -3325,16 +4768,71 @@ def launch_gui():
                 self.result_queue.put(("token", f"[ERROR] {e}"))
                 self.result_queue.put(("assistant_end", None))
 
+        def _run_chat_artworks_worker(self, items):
+            """Thread réseau : pour chaque œuvre citée par l'expert, cherche une image sur
+            internet puis renvoie le résultat sur result_queue (événement "chat_artwork_item")."""
+            used_urls = set()   # dedup : une même image ne doit pas se répéter entre les œuvres
+            for artist, title in items:
+                found = None
+                try:
+                    found = search_artwork_image(artist, title, exclude_urls=used_urls)
+                except Exception as e:
+                    print(f"  [X] Recherche d'image de l'œuvre échouée : {e}")
+                if found and found.get("image_url"):
+                    used_urls.add(found.get("image_url"))
+                self.result_queue.put(("chat_artwork_item",
+                                       {"artist": artist, "title": title,
+                                        "status": "ok" if found else "not_found",
+                                        "image_url": (found or {}).get("image_url", ""),
+                                        "link_url": (found or {}).get("link_url", ""),
+                                        "source": (found or {}).get("source", "")}))
+
         def _append_chat(self, speaker: str, text: str):
             """Ajoute un tour complet (avec préfixe locuteur) à l'historique affiché."""
             self._append_chat_raw(f"{speaker} : {text}\n\n")
 
+        # --- Motifs markdown légers reconnus dans le chat (ordre : gras > italique > code > titres > puces) ---
+        _MD_PATTERNS = (
+            (re.compile(r"\*\*[^*]+?\*\*"), "md_bold"),
+            (re.compile(r"(?<![ *#\w])\*[^*\s\n][^*\n]*?\*(?!\*)", re.DOTALL), "md_italic"),
+            (re.compile(r"`[^`\n]+`"), "md_code"),
+            (re.compile(r"^ {0,3}#{1,6} [^#\s].+$", re.MULTILINE), "md_h"),
+            (re.compile(r"^ {0,3}[-•] [^\s].+$", re.MULTILINE), "md_li"),
+        )
+
+        def _apply_md_tags(self, widget, start_index, end_index):
+            """Applique les tags de mise en forme markdown (gras/italique/code/titres/puces) sur la
+            région [start_index, end_index] d'un widget de chat.
+
+            Re-scanne le contenu COMPLET du widget à chaque insertion : un token de streaming qui
+            coupe une marque ** ou ## au milieu du mot sera complétée par le token suivant et
+            re-détectée alors (les tags sont ré-appliqués sans s'accumuler)."""
+            full = widget.get("1.0", "end-1c")
+            for pattern, tag in self._MD_PATTERNS:
+                for m in pattern.finditer(full):
+                    e = widget.index(f"1.0+{m.end()}c")
+                    if e <= start_index:
+                        continue
+                    s = widget.index(f"1.0+{m.start()}c")
+                    if s >= end_index:
+                        break
+                    widget.tag_add(tag, s, e)
+
         def _append_chat_raw(self, text: str):
-            """Ajoute un fragment brut (sans préfixe) à la fin de la zone de discussion, sans rien effacer."""
+            """Ajoute un fragment brut (sans préfixe) à la fin de la zone de discussion, sans rien
+            effacer. La zone de chat étant à lecture seule, chaque insertion est suivie d'un petit
+            re-scan de mise en forme markdown (gras, italique, titres ##, puces, code)."""
             self.chat_box.configure(state="normal")
+            start = self.chat_box.index("end-1c")
             self.chat_box.insert("end", text)
-            self.chat_box.see("end")
+            end = self.chat_box.index("end-1c")
+            if getattr(self, "_md_tags_ready", False):
+                try:
+                    self._apply_md_tags(self.chat_box, start, end)
+                except Exception as e:
+                    print(f"[!] Mise en forme du chat échouée : {e}")
             self.chat_box.configure(state="disabled")
+            self.chat_box.see("end")
 
         def _reset_chat(self):
             if self.is_running:
@@ -3345,6 +4843,7 @@ def launch_gui():
             self.chat_box.delete("1.0", "end")
             self.chat_box.configure(state="disabled")
             self._show_chat_list_items([])
+            self._reset_chat_artworks()
             self._append_log("[i] New conversation started.")
 
         def _open_history_window(self):
@@ -3418,6 +4917,7 @@ def launch_gui():
                 self._append_chat(speaker, msg["content"])
 
             self._show_chat_list_items([])
+            self._reset_chat_artworks()
             self._append_log(f"[i] Conversation loaded ({len(messages)} message(s)).")
 
             if win is not None:
@@ -3507,15 +5007,156 @@ def launch_gui():
 
             self.chat_items_frame.grid()
 
+        def _reset_chat_artworks(self):
+            """Vide le suivi des illustrations inline (nouvelle conversation / rechargement).
+            Les images sont inserees directement dans la zone de chat (chat_box), comme des
+            figures dans un document : il n'y a plus de cadre separe a detruire."""
+            self._chat_artwork_widgets = []
+
+        def _chat_artwork_inline(self, artist: str, title: str) -> dict:
+            """Insere un bloc d'illustration (legende en attente) A LA SUITE de la derniere
+            reponse dans la zone de chat, comme une figure integree au document. L'image sera
+            inseree juste au-dessus de la legende des qu'elle sera telechargee (thread reseau)."""
+            name = (artist + " \u2014 " + title) if artist else title
+            box = self.chat_box
+            inner = box._textbox
+            n = len(self._chat_artwork_widgets)
+            mark = "art_img_" + str(n)
+            tag = "art_cap_" + str(n)
+            box.configure(state="normal")
+            inner.insert("end", "\n")            # ligne vide = emplacement de la figure
+            inner.mark_set(mark, inner.index("end-1c"))   # marque robuste (insensible aux insertions)
+            inner.insert("end", "\n")            # ligne de legende
+            cap_start = inner.index("end-1c")
+            inner.insert("end", "\u25a1 " + name + " \u2014 recherche d'une image en ligne...")
+            cap_end = inner.index("end-1c")
+            inner.tag_add(tag, cap_start, cap_end)
+            box.configure(state="disabled")
+            record = {"name": name, "mark": mark, "cap_tag": tag, "link_url": "", "refs": []}
+            self._chat_artwork_widgets.append(record)
+            box.see("end")
+            return record
+
+        def _find_artwork_record(self, name: str):
+            for w in self._chat_artwork_widgets:
+                if w["name"] == name:
+                    return w
+            return None
+
+        def _set_caption_text(self, record: dict, text: str):
+            """Remplace le texte de la legende d'un bloc d'illustration (thread UI). Necrit que
+            sur la ligne de legende, sans toucher a la figure (marque) au-dessus."""
+            box = self.chat_box
+            inner = box._textbox
+            tag = record.get("cap_tag")
+            if not tag:
+                return
+            rng = inner.tag_ranges(tag)
+            if not rng:
+                return
+            s = str(rng[0])
+            try:
+                line_start = inner.index(s + " linestart")
+                line_end = inner.index(line_start + " lineend")
+            except Exception:
+                return
+            box.configure(state="normal")
+            inner.delete(line_start, line_end)
+            inner.insert(line_start, text)
+            ne = inner.index(line_start + " lineend")
+            inner.tag_add(tag, line_start, ne)
+            box.configure(state="disabled")
+
+        def _retag_artwork_link(self, record: dict):
+            """Rend la legende cliquable (ouvre la page de l'oeuvre) si un lien est connu."""
+            box = self.chat_box
+            tag = record.get("cap_tag")
+            url = (record.get("link_url") or "").strip()
+            if not tag:
+                return
+            try:
+                if url:
+                    box._textbox.tag_bind(tag, "<Button-1>", lambda _e, u=url: webbrowser.open(u))
+                else:
+                    box._textbox.tag_bind(tag, "<Button-1>", None)
+            except Exception:
+                pass
+
+        def _show_chat_artwork_result(self, item: dict):
+            """Met a jour le bloc d'illustration inline des que le thread de recherche a repondu
+            (thread UI). En cas d'echec, la legende le signale ; sinon lance le telechargement
+            puis l'insertion inline de l'image."""
+            name = ((item.get("artist") or "") + " \u2014 " + item.get("title", "")) if item.get("artist") else item.get("title", "")
+            record = self._find_artwork_record(name)
+            if record is None:
+                return
+            record["link_url"] = item.get("link_url") or ""
+            if item.get("status") != "ok":
+                self._set_caption_text(record, name + " \u2014 aucune image trouvee en ligne (Met / AIC / Wikimedia / web).")
+            else:
+                src = item.get("source") or "image trouvee en ligne"
+                self._set_caption_text(record, name + " \u2014 " + src + "   (clic sur cette ligne : voir l'oeuvre)")
+            self._retag_artwork_link(record)
+            if item.get("status") == "ok":
+                threading.Thread(target=self._run_chat_artwork_image_worker,
+                                 args=(record, item.get("image_url") or ""), daemon=True).start()
+
+        def _run_chat_artwork_image_worker(self, record: dict, url: str):
+            """Telecharge l'image (thread reseau), la redimensionne, puis l'insere INLINE dans
+            chat_box juste au-dessus de sa legende (thread UI via after), comme une figure."""
+            if Image is None:
+                self.after(0, lambda: self._set_caption_text(
+                    record, record["name"] + " \u2014 Pillow absent : image non affichable."))
+                return
+            if url:
+                data = download_image_bytes(url, timeout=60)
+                photo = None
+                if data:
+                    try:
+                        pil_img = Image.open(io.BytesIO(data))
+                        if pil_img.mode not in ("RGB", "RGBA"):
+                            pil_img = pil_img.convert("RGB")
+                        pil_img.thumbnail((460, 340))
+                        if ImageTk is not None:
+                            photo = ImageTk.PhotoImage(pil_img)
+                    except Exception:
+                        photo = None
+            else:
+                photo = None
+            if photo is None:
+                self.after(0, lambda: self._set_caption_text(
+                    record, record["name"] + " \u2014 image non lisible ou non telechargee en ligne."))
+                return
+            def _show():
+                box = self.chat_box
+                inner = box._textbox
+                try:
+                    box.configure(state="normal")
+                    inner.image_create(record["mark"], image=photo)
+                    box.configure(state="disabled")
+                    record["refs"].append(photo)   # reference vivante : evite la reclamation de l'image
+                    box.see(record["mark"])
+                except Exception as _e:
+                    try:
+                        box.configure(state="disabled")
+                    except Exception:
+                        pass
+                    print(f"[!] Insertion inline de l'illustration echouee : {_e}")
+            self.after(0, _show)
+
         def _selected_web_sources(self) -> list:
             sources = []
             if self.var_source_wikipedia.get():
                 sources.append("wikipedia")
             if self.var_source_met.get():
                 sources.append("met_museum")
+            if self.var_source_artic.get():
+                sources.append("artic")
+            if self.var_source_wikimedia.get():
+                sources.append("wikimedia_commons")
             if self.var_source_ddgs.get():
                 sources.append("ddgs")
-            return sources or ["wikipedia", "met_museum", "ddgs"]
+            return sources or ["wikipedia", "met_museum", "artic", "wikimedia_commons", "ddgs"]
 
         def _search_chat_item(self, item: str):
             """Lance une recherche web pour un seul élément détecté (bascule sur l'onglet Recherche web)."""
@@ -3605,6 +5246,8 @@ def launch_gui():
             )
             self.var_source_wikipedia = ctk.BooleanVar(value=True)
             self.var_source_met = ctk.BooleanVar(value=True)
+            self.var_source_artic = ctk.BooleanVar(value=True)
+            self.var_source_wikimedia = ctk.BooleanVar(value=True)
             self.var_source_ddgs = ctk.BooleanVar(value=True)
             ctk.CTkCheckBox(sources_frame, text="Wikipedia", variable=self.var_source_wikipedia).grid(
                 row=0, column=1, padx=10, pady=15
@@ -3612,12 +5255,18 @@ def launch_gui():
             ctk.CTkCheckBox(sources_frame, text="Met Museum", variable=self.var_source_met).grid(
                 row=0, column=2, padx=10, pady=15
             )
-            ctk.CTkCheckBox(sources_frame, text="Web search (FR/EN)", variable=self.var_source_ddgs).grid(
+            ctk.CTkCheckBox(sources_frame, text="Art Institute of Chicago", variable=self.var_source_artic).grid(
                 row=0, column=3, padx=10, pady=15
+            )
+            ctk.CTkCheckBox(sources_frame, text="Wikimedia Commons", variable=self.var_source_wikimedia).grid(
+                row=0, column=4, padx=10, pady=15
+            )
+            ctk.CTkCheckBox(sources_frame, text="Web search (FR/EN)", variable=self.var_source_ddgs).grid(
+                row=0, column=5, padx=10, pady=15
             )
             self.var_web_force = ctk.BooleanVar(value=False)
             ctk.CTkCheckBox(sources_frame, text="Force re-ingestion", variable=self.var_web_force).grid(
-                row=0, column=4, padx=(20, 15), pady=15
+                row=0, column=6, padx=(20, 15), pady=15
             )
 
             # --- Résultats (revue manuelle, sélection par case à cocher) ---
@@ -3683,12 +5332,19 @@ def launch_gui():
                 ).grid(row=0, column=0, sticky="w", padx=5, pady=5)
                 return
 
-            source_labels = {"wikipedia": "Wikipedia", "met_museum": "Met Museum", "ddgs": "Web"}
+            source_labels = {
+                "wikipedia": "Wikipedia", "met_museum": "Met Museum",
+                "artic": "Art Institute of Chicago", "wikimedia_commons": "Wikimedia Commons",
+                "ddgs": "Web",
+            }
 
             for i, result in enumerate(results):
                 var = ctk.BooleanVar(value=False)
                 self.web_result_vars.append(var)
-                is_met = result.get("source") == "met_museum"
+                source = result.get("source")
+                is_met = source == "met_museum"
+                is_artic = source == "artic"
+                is_wikimedia = source == "wikimedia_commons"
 
                 row_frame = ctk.CTkFrame(self.web_results_scroll)
                 row_frame.grid(row=i, column=0, sticky="ew", pady=4, padx=2)
@@ -3698,18 +5354,27 @@ def launch_gui():
                     row=0, column=0, rowspan=2, padx=(10, 5), pady=8
                 )
 
-                # --- Vignette (uniquement pour les résultats Met Museum, chargée en arrière-plan) ---
+                # --- Vignette (résultats avec image : Met Museum, AIC, Wikimedia Commons — chargée en arrière-plan) ---
                 thumb_label = ctk.CTkLabel(row_frame, text="", width=56, height=56)
+                thumb_url = None
                 if is_met:
-                    thumb_label.grid(row=0, column=1, rowspan=2, padx=(0, 5), pady=8)
                     obj_data = result.get("_object_data") or {}
                     thumb_url = obj_data.get("primaryImageSmall") or obj_data.get("primaryImage")
-                    if thumb_url and Image is not None:
+                elif is_artic:
+                    obj_data = result.get("_object_data") or {}
+                    image_id = obj_data.get("image_id")
+                    if image_id:
+                        thumb_url = f"{result.get('_iiif_url')}/{image_id}/full/200,/0/default.jpg"
+                elif is_wikimedia:
+                    thumb_url = result.get("_thumb_url")
+                if thumb_url:
+                    thumb_label.grid(row=0, column=1, rowspan=2, padx=(0, 5), pady=8)
+                    if Image is not None:
                         threading.Thread(
-                            target=self._load_met_thumbnail, args=(thumb_url, thumb_label), daemon=True
+                            target=self._load_result_thumbnail, args=(thumb_url, thumb_label), daemon=True
                         ).start()
 
-                title_text = f"{result['title']}   ·   {source_labels.get(result['source'], result['source'])}"
+                title_text = f"{result['title']}   ·   {source_labels.get(source, source)}"
                 ctk.CTkLabel(
                     row_frame, text=title_text, font=FONT_LABEL, anchor="w", justify="left", wraplength=600
                 ).grid(row=0, column=2, sticky="ew", padx=5, pady=(8, 0))
@@ -3731,14 +5396,23 @@ def launch_gui():
                     command=lambda r=result: self._preview_web_result(r),
                 ).pack(pady=(0, 4))
 
+                # "Send to analysis" : réservé aux sources qui rattachent l'image à une œuvre
+                # cataloguée (artiste/titre/date/technique) — pas Wikimedia Commons, dont les
+                # fichiers ne sont pas nécessairement des reproductions d'œuvres cataloguées.
                 if is_met:
                     ctk.CTkButton(
                         btn_col, text="Send to analysis", width=110, height=28,
                         command=lambda r=result: self._send_met_result_to_analysis(r),
                     ).pack()
+                elif is_artic:
+                    ctk.CTkButton(
+                        btn_col, text="Send to analysis", width=110, height=28,
+                        command=lambda r=result: self._send_artic_result_to_analysis(r),
+                    ).pack()
 
-        def _load_met_thumbnail(self, url: str, label_widget):
-            """Télécharge une vignette Met Museum en arrière-plan et l'affiche une fois prête (thread-safe via after)."""
+        def _load_result_thumbnail(self, url: str, label_widget):
+            """Télécharge une vignette (Met Museum / AIC / Wikimedia Commons) en arrière-plan et
+            l'affiche une fois prête (thread-safe via after)."""
             data = download_image_bytes(url)
             if not data:
                 return
@@ -3879,13 +5553,73 @@ def launch_gui():
 
             def _fill(entry, value):
                 if value:
-                    entry.delete(0, "end")
-                    entry.insert(0, value)
+                    entry.set(value)
 
             _fill(self.entry_artiste_a, obj.get("artistDisplayName", ""))
             _fill(self.entry_oeuvre_a, obj.get("title", ""))
             _fill(self.entry_periode_a, obj.get("objectDate", "") or obj.get("period", ""))
             _fill(self.entry_technique_a, obj.get("medium", ""))
+
+            self.analysis_mode.set("vision")
+            self.tabview.set("Artwork Analysis")
+            self.analysis_subtabview.set("Single Image")
+            self._append_log(f"[OK] Artwork sent to analysis: {obj.get('title', '(untitled)')}")
+
+        def _send_artic_result_to_analysis(self, result):
+            if self.is_running:
+                self._append_log("[!] Another operation is in progress, try again in a moment.")
+                return
+
+            obj = result.get("_object_data") or {}
+            image_id = obj.get("image_id")
+            if not image_id:
+                self._append_log("[!] This Art Institute of Chicago artwork has no usable image.")
+                return
+            iiif_url = result.get("_iiif_url") or "https://www.artic.edu/iiif/2"
+            image_url = f"{iiif_url}/{image_id}/full/843,/0/default.jpg"  # taille recommandée par l'AIC
+
+            self.active_job = "artic_to_analysis"
+            self.is_running = True
+            self.progress_bar.start()
+            self.status_label.configure(text=f"Fetching image: {obj.get('title', '')}...")
+
+            self.worker_thread = threading.Thread(
+                target=self._run_send_artic_to_analysis_worker, args=(image_url, obj), daemon=True
+            )
+            self.worker_thread.start()
+
+        def _run_send_artic_to_analysis_worker(self, image_url: str, obj: dict):
+            writer = QueueWriter(self.log_queue)
+            try:
+                with contextlib.redirect_stdout(writer):
+                    print(f"[...] Downloading image: {image_url}")
+                    data = download_image_bytes(image_url)
+                    if not data:
+                        print("[X] Image download failed.")
+                        return
+                    image_path = save_image_bytes_to_temp(data, suffix=".jpg")  # IIIF renvoie toujours du JPEG ici
+                    print(f"[OK] Image saved temporarily: {image_path}")
+                    self.result_queue.put(("artic_to_analysis", {"image_path": image_path, "obj": obj}))
+            except Exception as e:
+                print(f"[X] Error while sending to analysis: {e}")
+
+        def _apply_artic_result_to_analysis(self, payload: dict):
+            """Bascule sur l'onglet 'Analyse d'œuvre' et préremplit l'image + les métadonnées connues (thread UI)."""
+            image_path: Path = payload["image_path"]
+            obj = payload["obj"]
+
+            self.selected_image = image_path
+            self.image_path_label.configure(text=str(self.selected_image), text_color="white")
+            self._refresh_analysis_image_preview()
+
+            def _fill(entry, value):
+                if value:
+                    entry.set(value)
+
+            _fill(self.entry_artiste_a, (obj.get("artist_display") or "").replace("\n", ", "))
+            _fill(self.entry_oeuvre_a, obj.get("title", ""))
+            _fill(self.entry_periode_a, obj.get("date_display", ""))
+            _fill(self.entry_technique_a, obj.get("medium_display", ""))
 
             self.analysis_mode.set("vision")
             self.tabview.set("Artwork Analysis")
@@ -3942,6 +5676,393 @@ def launch_gui():
                     print(f"\n[DONE] {len(selected)} source(s) processed.")
             except Exception as e:
                 print(f"[X] Error during web ingestion: {e}")
+
+        # --------------------------------------------------------
+        # ONGLET "AGENT" : détection de lacunes RAG + propositions de sources (validation manuelle)
+        # --------------------------------------------------------
+        #
+        # Rôle 1 de l'agent : au lieu de répondre "pas assez de résultats", diagnostiquer POURQUOI
+        # (sous-thèmes manquants) et proposer des recherches web/musées ciblées sur ces angles.
+        # Règle de sécurité : cet onglet ne modifie JAMAIS la base tout seul. L'intégration d'une
+        # source ne se produit que si l'utilisateur la coche puis clique "Ingest validated sources".
+
+        def _build_agent_tab(self, parent):
+            parent.grid_rowconfigure(3, weight=2)
+            parent.grid_rowconfigure(4, weight=1)
+
+            # --- Question + lancement de l'investigation ---
+            question_frame = ctk.CTkFrame(parent)
+            question_frame.grid(row=0, column=0, padx=0, pady=(10, 10), sticky="ew")
+            question_frame.grid_columnconfigure(0, weight=1)
+
+            ctk.CTkLabel(
+                question_frame,
+                text="Ask a precise question — the agent checks whether the local base can really answer it",
+                font=FONT_LABEL,
+            ).grid(row=0, column=0, columnspan=2, padx=15, pady=(15, 5), sticky="w")
+
+            self.agent_question_box = ctk.CTkTextbox(question_frame, height=60, font=FONT_LOG)
+            self.agent_question_box.grid(row=1, column=0, padx=(15, 10), pady=(0, 15), sticky="ew")
+
+            self.btn_agent_investigate = ctk.CTkButton(
+                question_frame, text="Investigate", font=FONT_LABEL, height=35, width=140,
+                command=self._start_agent_investigation,
+            )
+            self.btn_agent_investigate.grid(row=1, column=1, padx=(0, 15), pady=(0, 15), sticky="ne")
+
+            # --- Sources interrogées pour les requêtes ciblées ---
+            sources_frame = ctk.CTkFrame(parent)
+            sources_frame.grid(row=1, column=0, padx=0, pady=(0, 10), sticky="ew")
+            ctk.CTkLabel(sources_frame, text="Sources:", font=FONT_LABEL).grid(
+                row=0, column=0, padx=(15, 10), pady=15, sticky="w"
+            )
+            self.var_agent_source_wikipedia = ctk.BooleanVar(value=True)
+            self.var_agent_source_met = ctk.BooleanVar(value=True)
+            self.var_agent_source_ddgs = ctk.BooleanVar(value=True)
+            ctk.CTkCheckBox(sources_frame, text="Wikipedia", variable=self.var_agent_source_wikipedia).grid(
+                row=0, column=1, padx=10, pady=15
+            )
+            ctk.CTkCheckBox(sources_frame, text="Met Museum", variable=self.var_agent_source_met).grid(
+                row=0, column=2, padx=10, pady=15
+            )
+            ctk.CTkCheckBox(sources_frame, text="Web search (FR/EN)", variable=self.var_agent_source_ddgs).grid(
+                row=0, column=3, padx=10, pady=15
+            )
+
+            # --- Diagnostic (suffisant ? sous-thèmes manquants ? raison ?) ---
+            self.agent_diag_label = ctk.CTkLabel(
+                parent, text="No investigation yet.", font=FONT_LABEL,
+                anchor="w", justify="left", wraplength=800, text_color="gray70",
+            )
+            self.agent_diag_label.grid(row=2, column=0, padx=15, pady=(0, 10), sticky="ew")
+
+            # --- Sources candidates proposées (revue manuelle, sélection par case à cocher) ---
+            candidates_frame = ctk.CTkFrame(parent)
+            candidates_frame.grid(row=3, column=0, padx=0, pady=(0, 10), sticky="nsew")
+            candidates_frame.grid_columnconfigure(0, weight=1)
+            candidates_frame.grid_rowconfigure(1, weight=1)
+
+            candidates_header = ctk.CTkFrame(candidates_frame, fg_color="transparent")
+            candidates_header.grid(row=0, column=0, padx=15, pady=(15, 5), sticky="ew")
+            ctk.CTkLabel(
+                candidates_header, text="Proposed sources (check what to validate for integration)",
+                font=FONT_LABEL,
+            ).pack(side="left")
+            ctk.CTkButton(
+                candidates_header, text="Ingest validated sources", font=FONT_LABEL, height=30,
+                command=self._start_agent_ingest,
+            ).pack(side="right")
+
+            self.agent_candidates_scroll = ctk.CTkScrollableFrame(candidates_frame, fg_color="transparent")
+            self.agent_candidates_scroll.grid(row=1, column=0, padx=15, pady=(0, 15), sticky="nsew")
+            self.agent_candidates_scroll.grid_columnconfigure(0, weight=1)
+
+            # --- Réponse finale (à partir des extraits en base, y compris les sources validées) ---
+            answer_frame = ctk.CTkFrame(parent)
+            answer_frame.grid(row=4, column=0, padx=0, pady=(0, 10), sticky="nsew")
+            answer_frame.grid_columnconfigure(0, weight=1)
+            answer_frame.grid_rowconfigure(1, weight=1)
+
+            answer_header = ctk.CTkFrame(answer_frame, fg_color="transparent")
+            answer_header.grid(row=0, column=0, padx=15, pady=(15, 5), sticky="ew")
+            ctk.CTkLabel(
+                answer_header, text="Answer (only from base excerpts + sources you validated)", font=FONT_LABEL,
+            ).pack(side="left")
+            self.btn_agent_answer = ctk.CTkButton(
+                answer_header, text="Answer", font=FONT_LABEL, height=30, width=110,
+                command=self._start_agent_answer,
+            )
+            self.btn_agent_answer.pack(side="right")
+
+            self.agent_answer_box = ctk.CTkTextbox(answer_frame, font=FONT_LOG, wrap="word")
+            self.agent_answer_box.grid(row=1, column=0, padx=15, pady=(0, 15), sticky="nsew")
+            self.agent_answer_box.configure(state="disabled")
+
+            # Mêmes tags de mise en forme que le chat (gras/titres/puces/code), silencieusement.
+            if getattr(self, "_md_tags_ready", False):
+                try:
+                    self.agent_answer_box.tag_config("md_bold", foreground="#E8F0FE", spacing1=1)
+                    self.agent_answer_box.tag_config("md_italic", foreground="#C9D6EC", underline=True)
+                    self.agent_answer_box.tag_config("md_h", foreground="#9CDCFE",
+                                                       background="#24344A", spacing3=10)
+                    self.agent_answer_box.tag_config("md_li", lmargin1=26, lmargin2=42)
+                    self.agent_answer_box.tag_config("md_code", foreground="#E0A87E", background="#2C2C33")
+                except Exception:
+                    pass
+
+        def _selected_agent_sources(self) -> list:
+            sources = []
+            if self.var_agent_source_wikipedia.get():
+                sources.append("wikipedia")
+            if self.var_agent_source_met.get():
+                sources.append("met_museum")
+            if self.var_agent_source_ddgs.get():
+                sources.append("ddgs")
+            return sources or ["wikipedia", "met_museum", "ddgs"]
+
+        def _start_agent_investigation(self):
+            if self.is_running:
+                return
+            question = self.agent_question_box.get("1.0", "end").strip()
+            if not question:
+                self._append_log("[!] The question is empty.")
+                return
+            self.agent_question = question
+            sources = self._selected_agent_sources()
+
+            self.agent_diag_label.configure(text="Investigating...", text_color="gray70")
+            self._populate_agent_candidates([])
+            self.agent_answer_box.configure(state="normal")
+            self.agent_answer_box.delete("1.0", "end")
+            self.agent_answer_box.configure(state="disabled")
+
+            self.active_job = "agent_investigate"
+            self.is_running = True
+            self.btn_agent_investigate.configure(state="disabled", text="Investigating...")
+            self.progress_bar.start()
+            self.status_label.configure(text="Diagnosing gaps in the knowledge base...")
+
+            self.worker_thread = threading.Thread(
+                target=self._run_agent_investigate_worker, args=(question, sources), daemon=True
+            )
+            self.worker_thread.start()
+
+        def _run_agent_investigate_worker(self, question, sources):
+            writer = QueueWriter(self.log_queue)
+            empty_result = {
+                "chunks": [], "sufficient": True, "missing_subtopics": [], "reason": "",
+                "iterations": [], "candidates": [],
+            }
+            try:
+                with contextlib.redirect_stdout(writer):
+                    if not check_ollama_models():
+                        print("[ABORTED] Fix the missing models above before retrying.")
+                        self.result_queue.put(("agent_investigation", dict(empty_result, reason="Ollama unavailable")))
+                        return
+                    result = agent_investigate(question, top_k=TOP_K_DEFAULT, sources=tuple(sources))
+                    self.result_queue.put(("agent_investigation", result))
+            except Exception as e:
+                print(f"[X] Error during investigation: {e}")
+                self.result_queue.put(("agent_investigation", dict(empty_result, reason=str(e))))
+
+        def _apply_agent_investigation(self, result: dict):
+            """Affiche le diagnostic + les sources candidates renvoyées par agent_investigate() (thread UI)."""
+            self.agent_investigation = result
+            missing = result.get("missing_subtopics") or []
+            reason = result.get("reason", "")
+
+            if result.get("sufficient"):
+                diag = "[OK] The local base seems sufficient to answer precisely."
+                color = "#6FA96F"
+            else:
+                diag = "[!] Gap detected."
+                if missing:
+                    diag += " Missing: " + ", ".join(missing) + "."
+                color = "#C99A3C"
+            if reason:
+                diag += f" ({reason})"
+            self.agent_diag_label.configure(text=diag, text_color=color)
+
+            self._populate_agent_candidates(result.get("candidates") or [])
+
+        def _populate_agent_candidates(self, candidates: list):
+            for widget in self.agent_candidates_scroll.winfo_children():
+                widget.destroy()
+            self.agent_candidates = candidates
+            self.agent_candidate_vars = []
+
+            if not candidates:
+                ctk.CTkLabel(
+                    self.agent_candidates_scroll, text="No candidate source proposed yet.", font=("Segoe UI", 11)
+                ).grid(row=0, column=0, sticky="w", padx=5, pady=5)
+                return
+
+            relevance_color = {"haute": "#6FA96F", "moyenne": "#C99A3C", "faible": "gray60"}
+            source_labels = {"wikipedia": "Wikipedia", "met_museum": "Met Museum", "ddgs": "Web"}
+
+            for i, result in enumerate(candidates):
+                var = ctk.BooleanVar(value=(result.get("_relevance") == "haute"))
+                self.agent_candidate_vars.append(var)
+
+                row_frame = ctk.CTkFrame(self.agent_candidates_scroll)
+                row_frame.grid(row=i, column=0, sticky="ew", pady=4, padx=2)
+                row_frame.grid_columnconfigure(1, weight=1)
+
+                ctk.CTkCheckBox(row_frame, text="", variable=var, width=20).grid(
+                    row=0, column=0, rowspan=2, padx=(10, 5), pady=8
+                )
+
+                relevance = result.get("_relevance", "?")
+                title_text = (
+                    f"{result.get('title', '?')}   ·   {source_labels.get(result.get('source'), result.get('source'))}"
+                    f"   ·   relevance: {relevance}"
+                )
+                ctk.CTkLabel(
+                    row_frame, text=title_text, font=FONT_LABEL, anchor="w", justify="left",
+                    wraplength=580, text_color=relevance_color.get(relevance, "white"),
+                ).grid(row=0, column=1, sticky="ew", padx=5, pady=(8, 0))
+
+                note_bits = []
+                if result.get("_query"):
+                    note_bits.append(f"[{result['_query']}]")
+                if result.get("_relevance_note"):
+                    note_bits.append(result["_relevance_note"])
+                note_bits.append(result.get("snippet") or result.get("url", ""))
+                ctk.CTkLabel(
+                    row_frame, text="  ·  ".join(b for b in note_bits if b), font=("Segoe UI", 10),
+                    text_color="gray60", anchor="w", justify="left", wraplength=580,
+                ).grid(row=1, column=1, sticky="ew", padx=5, pady=(0, 8))
+
+                ctk.CTkButton(
+                    row_frame, text="Preview", width=100, height=28,
+                    fg_color="gray30", hover_color="gray20",
+                    command=lambda r=result: self._preview_agent_candidate(r),
+                ).grid(row=0, column=2, rowspan=2, padx=10)
+
+        def _preview_agent_candidate(self, result: dict):
+            """Prévisualisation ponctuelle (fenêtre séparée) : ne bloque pas les autres actions de l'onglet."""
+            win = ctk.CTkToplevel(self)
+            win.title(result.get("title", "Preview"))
+            win.geometry("700x500")
+            win.transient(self)
+
+            box = ctk.CTkTextbox(win, font=FONT_LOG, wrap="word")
+            box.pack(fill="both", expand=True, padx=15, pady=15)
+            box.insert("1.0", "Fetching...")
+            box.configure(state="disabled")
+
+            threading.Thread(target=self._run_agent_preview_worker, args=(result, box), daemon=True).start()
+
+        def _run_agent_preview_worker(self, result: dict, box):
+            try:
+                content = fetch_web_content(result)
+                if "_error" in content:
+                    text = f"[ERROR] {content['_error']}"
+                else:
+                    text = f"{content['title']}\n{result.get('url', '')}\n\n{content['text'][:5000]}"
+                    if len(content["text"]) > 5000:
+                        text += "\n\n[...] (preview truncated to 5000 characters)"
+            except Exception as e:
+                text = f"[ERROR] {e}"
+
+            def _apply():
+                if box.winfo_exists():
+                    box.configure(state="normal")
+                    box.delete("1.0", "end")
+                    box.insert("1.0", text)
+                    box.configure(state="disabled")
+
+            self.after(0, _apply)
+
+        def _start_agent_ingest(self):
+            if self.is_running:
+                return
+            selected = [r for r, v in zip(self.agent_candidates, self.agent_candidate_vars) if v.get()]
+            if not selected:
+                self._append_log("[!] No source checked for integration.")
+                return
+
+            self.active_job = "agent_ingest"
+            self.is_running = True
+            self.btn_agent_investigate.configure(state="disabled")
+            self.progress_bar.start()
+            self.status_label.configure(text=f"Integrating {len(selected)} validated source(s)...")
+
+            self.worker_thread = threading.Thread(
+                target=self._run_agent_ingest_worker, args=(selected,), daemon=True
+            )
+            self.worker_thread.start()
+
+        def _run_agent_ingest_worker(self, selected: list):
+            writer = QueueWriter(self.log_queue)
+            try:
+                with contextlib.redirect_stdout(writer):
+                    if not check_ollama_models():
+                        print("[ABORTED] Fix the missing models above before retrying.")
+                        return
+
+                    sqlite_conn = init_sqlite(DB_PATH)
+                    chroma_collection = init_chroma()
+
+                    for i, result in enumerate(selected, start=1):
+                        print(f"\n[agent][{i}/{len(selected)}] {result.get('title', '?')} ({result.get('url', '')})")
+                        try:
+                            outcome = ingest_web_result(result, sqlite_conn, chroma_collection)
+                        except Exception as e:
+                            print(f"  [X] Unexpected error: {e}")
+                            continue
+                        tag = {"ok": "[OK]", "skip": "[SKIP]", "partial": "[!]", "error": "[X]"}.get(
+                            outcome["status"], "[?]"
+                        )
+                        print(f"  {tag} {outcome['message']}")
+
+                    print(f"\n[agent] {len(selected)} validated source(s) integrated into the base.")
+            except Exception as e:
+                print(f"[X] Error during integration: {e}")
+
+        def _start_agent_answer(self):
+            if self.is_running:
+                return
+            question = (self.agent_question or self.agent_question_box.get("1.0", "end").strip())
+            if not question:
+                self._append_log("[!] Ask a question and run an investigation first.")
+                return
+
+            self.active_job = "agent_answer"
+            self.is_running = True
+            self.btn_agent_answer.configure(state="disabled", text="Answering...")
+            self.progress_bar.start()
+            self.status_label.configure(text="Generating the answer from base + validated sources...")
+
+            self.agent_answer_box.configure(state="normal")
+            self.agent_answer_box.delete("1.0", "end")
+            self.agent_answer_box.configure(state="disabled")
+
+            self.worker_thread = threading.Thread(
+                target=self._run_agent_answer_worker, args=(question,), daemon=True
+            )
+            self.worker_thread.start()
+
+        def _run_agent_answer_worker(self, question: str):
+            writer = QueueWriter(self.log_queue)
+            try:
+                with contextlib.redirect_stdout(writer):
+                    print("[agent] Final search in the base (includes any just-validated sources)...")
+                    chunks = search_chunks(question, top_k=TOP_K_DEFAULT)
+                    print(f"[agent] {len(chunks)} excerpt(s) used to answer" if chunks
+                          else "[agent] No relevant excerpt found in the base")
+                    stats = {}
+                    ask_llm(
+                        question, chunks,
+                        on_token=lambda tok: self.result_queue.put(("agent_answer_token", tok)),
+                        stats=stats,
+                    )
+                    self.result_queue.put(("agent_answer_end", None))
+                    print(format_llm_stats(stats))
+            except Exception as e:
+                self.result_queue.put(("agent_answer_token", f"[ERROR] {e}"))
+                self.result_queue.put(("agent_answer_end", None))
+
+        def _append_agent_answer(self, text: str):
+            # Les marqueurs ARTWORK|... (instructions de fin de réponse) ne s'affichent pas
+            # dans la zone de réponse de l'agent.
+            clean = _ARTWORK_MARKER_LINE.sub("", text)
+            if not clean:
+                return
+            self.agent_answer_box.configure(state="normal")
+            self.agent_answer_box.insert("end", clean)
+            if getattr(self, "_md_tags_ready", False):
+                try:
+                    full = self.agent_answer_box.get("1.0", "end-1c")
+                    for pattern, tag in self._MD_PATTERNS:
+                        for m in pattern.finditer(full):
+                            self.agent_answer_box.tag_add(tag,
+                                                          self.agent_answer_box.index(f"1.0+{m.start()}c"),
+                                                          self.agent_answer_box.index(f"1.0+{m.end()}c"))
+                except Exception:
+                    pass
+            self.agent_answer_box.see("end")
+            self.agent_answer_box.configure(state="disabled")
 
         # --------------------------------------------------------
         # ONGLET PARAMÈTRES
@@ -4092,13 +6213,45 @@ def launch_gui():
                 text_color="gray70",
             )
 
-        def _labeled_entry(self, parent, label_text, row, col):
+        def _labeled_entry(self, parent, label_text, row, col, tag_field=None):
+            """
+            tag_field : nom de colonne de tag ('courant'/'artiste'/'periode'/'technique'/'oeuvre')
+            pour préremplir un menu déroulant (CTkComboBox, éditable) avec les valeurs déjà
+            utilisées en base — cohérence des tags, sans empêcher de taper une valeur nouvelle.
+            Laisse tag_field=None pour un champ texte libre classique (CTkEntry).
+            """
             container = ctk.CTkFrame(parent, fg_color="transparent")
             container.grid(row=row, column=col, padx=15, pady=5, sticky="ew")
             ctk.CTkLabel(container, text=label_text, font=("Segoe UI", 10), text_color="gray70").pack(anchor="w")
-            entry = ctk.CTkEntry(container)
+
+            if tag_field:
+                try:
+                    values = get_distinct_tag_values(self.history_conn, tag_field)
+                except Exception:
+                    values = []
+                entry = ctk.CTkComboBox(container, values=values)
+                entry.set("")  # CTkComboBox préremplit sinon avec la 1ère valeur (ou un texte par défaut)
+                self._tag_comboboxes.setdefault(tag_field, []).append(entry)
+            else:
+                entry = ctk.CTkEntry(container)
             entry.pack(fill="x")
             return entry
+
+        def _refresh_tag_suggestions(self):
+            """
+            Recharge les valeurs proposées par les menus déroulants de tags depuis la base —
+            appelé après toute ingestion susceptible d'avoir introduit de nouvelles valeurs
+            (documents, analyses d'œuvres, recherche web/agent), pour que les suggestions
+            restent à jour sans avoir à redémarrer l'application. Ne touche jamais au texte
+            déjà saisi/sélectionné dans les champs, seulement à la liste déroulante.
+            """
+            for field, comboboxes in self._tag_comboboxes.items():
+                try:
+                    values = get_distinct_tag_values(self.history_conn, field)
+                except Exception:
+                    continue
+                for combobox in comboboxes:
+                    combobox.configure(values=values)
 
         # --------------------------------------------------------
         # SÉLECTION DE FICHIERS
@@ -4206,6 +6359,7 @@ def launch_gui():
             auto_ingest = self.batch_auto_ingest_var.get()
             auto_rename = self.batch_auto_rename_var.get()
             rename_pattern = self.batch_rename_pattern_entry.get().strip() or "{artiste} - {oeuvre}"
+            batch_artiste = self.batch_artiste_entry.get().strip()
 
             # on repart d'une file de révision propre pour ce nouveau lot
             for child in list(self.batch_review_frame.winfo_children()):
@@ -4224,12 +6378,12 @@ def launch_gui():
 
             self.worker_thread = threading.Thread(
                 target=self._run_batch_analysis_worker,
-                args=(list(self.batch_image_files), auto_ingest, auto_rename, rename_pattern),
+                args=(list(self.batch_image_files), auto_ingest, auto_rename, rename_pattern, batch_artiste),
                 daemon=True,
             )
             self.worker_thread.start()
 
-        def _run_batch_analysis_worker(self, image_files, auto_ingest, auto_rename, rename_pattern):
+        def _run_batch_analysis_worker(self, image_files, auto_ingest, auto_rename, rename_pattern, batch_artiste=""):
             writer = QueueWriter(self.log_queue)
             try:
                 with contextlib.redirect_stdout(writer):
@@ -4251,12 +6405,14 @@ def launch_gui():
                             continue
 
                         print(f"[...] ({i}/{total}) Analyzing: {img_path.name}")
-                        analysis_text = analyze_artwork_vision(img_path)
+                        analysis_text = analyze_artwork_vision(img_path, artiste=batch_artiste)
                         if not analysis_text:
                             print(f"[X] ({i}/{total}) Analysis failed: {img_path.name}")
                             continue
 
                         metadata = autotag_chunk(analysis_text)
+                        if batch_artiste and not metadata.artiste:
+                            metadata.artiste = batch_artiste
 
                         current_path = img_path
                         if auto_rename:
@@ -4330,9 +6486,7 @@ def launch_gui():
             self._refresh_analysis_image_preview()
 
             def _fill(entry, value):
-                entry.delete(0, "end")
-                if value:
-                    entry.insert(0, value)
+                entry.set(value or "")
 
             _fill(self.entry_artiste_a, metadata.artiste)
             _fill(self.entry_oeuvre_a, metadata.oeuvre)
@@ -4381,11 +6535,19 @@ def launch_gui():
         # --------------------------------------------------------
 
         def _append_log(self, text: str):
-            self.log_box.configure(state="normal")
-            self.log_box.insert("end", text if text.endswith("\n") else text + "\n")
-            self.log_box.see("end")
-            self.log_box.configure(state="disabled")
-
+            """Ajoute une ligne au journal. Tolere l'appel avant que la zone de journal
+            (self.log_box) ne soit construite : on log alors sur stdout."""
+            box = getattr(self, "log_box", None)
+            if box is None:
+                print(text)
+                return
+            try:
+                box.configure(state="normal")
+                box.insert("end", text if text.endswith("\n") else text + "\n")
+                box.see("end")
+                box.configure(state="disabled")
+            except Exception:
+                print(text)
         def _poll_log_queue(self):
             try:
                 while True:
@@ -4400,7 +6562,11 @@ def launch_gui():
                     if kind == "assistant_start":
                         self._append_chat_raw("Expert: ")
                     elif kind == "token":
-                        self._append_chat_raw(payload)
+                        # Masque les lignes d'instruction ARTWORK|... (recherche d'image)
+                        # a l'affichage en direct : seul le texte propre s'affiche dans le chat.
+                        display = _ARTWORK_MARKER_LINE.sub("", payload)
+                        if display:
+                            self._append_chat_raw(display)
                     elif kind == "assistant_end":
                         self._append_chat_raw("\n\n")
                     elif kind == "web_results":
@@ -4409,13 +6575,27 @@ def launch_gui():
                         self._set_web_preview(payload)
                     elif kind == "chat_list_items":
                         self._show_chat_list_items(payload)
+                    elif kind == "chat_artwork_start":
+                        self._reset_chat_artworks()
+                        for _artist, _title in (payload or []):
+                            self._chat_artwork_inline(_artist, _title)
+                    elif kind == "chat_artwork_item":
+                        self._show_chat_artwork_result(payload)
                     elif kind == "met_to_analysis":
                         self._apply_met_result_to_analysis(payload)
+                    elif kind == "artic_to_analysis":
+                        self._apply_artic_result_to_analysis(payload)
                     elif kind == "batch_progress":
                         i, total, name = payload
                         self.status_label.configure(text=f"Batch analysis: {i}/{total} — {name}")
                     elif kind == "batch_review_item":
                         self._add_batch_review_item(payload)
+                    elif kind == "agent_investigation":
+                        self._apply_agent_investigation(payload)
+                    elif kind == "agent_answer_token":
+                        self._append_agent_answer(payload)
+                    elif kind == "agent_answer_end":
+                        pass
             except queue.Empty:
                 pass
 
@@ -4642,6 +6822,7 @@ def launch_gui():
 
             if self.active_job == "documents":
                 self.btn_run.configure(state="normal", text="Start ingestion")
+                self._refresh_tag_suggestions()
             elif self.active_job == "generation":
                 self.btn_generate_analysis.configure(state="normal", text="Generate analysis (vision)")
                 self.btn_ingest_analysis.configure(state="normal")
@@ -4651,10 +6832,12 @@ def launch_gui():
             elif self.active_job == "ingest_analysis":
                 self.btn_ingest_analysis.configure(state="normal", text="Ingest this analysis")
                 self.btn_generate_analysis.configure(state="normal")
+                self._refresh_tag_suggestions()
             elif self.active_job == "batch_analysis":
                 self.btn_start_batch.configure(state="normal", text="Analyze the folder")
                 self.btn_generate_analysis.configure(state="normal")
                 self.btn_ingest_analysis.configure(state="normal")
+                self._refresh_tag_suggestions()
             elif self.active_job == "rag_query":
                 self.btn_search.configure(state="normal", text="Send")
             elif self.active_job == "web_search":
@@ -4663,6 +6846,23 @@ def launch_gui():
                 self.btn_web_ingest.configure(state="normal")
             elif self.active_job == "web_ingest":
                 self.btn_web_ingest.configure(state="normal", text="Ingest selection")
+                self._refresh_tag_suggestions()
+            elif self.active_job == "agent_investigate":
+                self.btn_agent_investigate.configure(state="normal", text="Investigate")
+            elif self.active_job == "agent_ingest":
+                self.btn_agent_investigate.configure(state="normal")
+                self._refresh_tag_suggestions()
+            elif self.active_job == "agent_answer":
+                self.btn_agent_answer.configure(state="normal", text="Answer")
+            elif self.active_job == "library_delete":
+                self.btn_library_integrity.configure(state="normal")
+                self._refresh_library()
+                self._refresh_tag_suggestions()
+            elif self.active_job == "library_integrity":
+                self.btn_library_integrity.configure(state="normal", text="Check integrity")
+                self._refresh_library()
+            elif self.active_job == "library_duplicates":
+                self.btn_library_duplicates.configure(state="normal", text="Find near-duplicates")
 
             self.status_label.configure(text="Done.")
             self.active_job = None
@@ -4864,6 +7064,82 @@ def _run_chat(args, parser):
         print(f"\n{format_llm_stats(stats)}\n")
 
 
+def _run_agent(args, parser):
+    """
+    Rôle 1 de l'agent en CLI : diagnostique les lacunes RAG pour `args.question`, propose des
+    sources web/musées ciblées, demande une validation manuelle explicite (indices séparés par des
+    virgules) avant toute ingestion, puis répond à partir de la base (question initiale + toute
+    source validée).
+    """
+    if not check_ollama_models():
+        print("\n[ABANDON] Corrige les modèles manquants ci-dessus avant de relancer.")
+        sys.exit(1)
+
+    print(f"=== Agent : diagnostic de lacune pour \"{args.question}\" ===\n")
+    log: list = []
+    result = agent_investigate(
+        args.question, top_k=args.top_k, max_iterations=args.max_iterations, log=log,
+    )
+
+    print()
+    if result["sufficient"]:
+        print("[OK] La base locale semble suffisante" + (f" — {result['reason']}" if result["reason"] else ""))
+    else:
+        print("[!] Lacune détectée" + (f" — {result['reason']}" if result["reason"] else ""))
+        if result["missing_subtopics"]:
+            print(f"    Sous-thèmes manquants : {', '.join(result['missing_subtopics'])}")
+
+    candidates = result["candidates"]
+    if candidates:
+        print(f"\n=== {len(candidates)} source(s) candidate(s) proposée(s) ===")
+        for i, c in enumerate(candidates, start=1):
+            rel = c.get("_relevance", "?")
+            note = c.get("_relevance_note", "")
+            print(f"[{i}] ({rel}) {c.get('title', '?')} — {c.get('url', '')}")
+            if note:
+                print(f"     {note}")
+
+        choice = input(
+            "\nIndices à valider pour intégration dans la base (ex: 1,3), vide pour aucun : "
+        ).strip()
+        if choice:
+            try:
+                indices = sorted({int(x.strip()) for x in choice.split(",") if x.strip()})
+            except ValueError:
+                print("[!] Entrée invalide, aucune source intégrée.")
+                indices = []
+            sqlite_conn = init_sqlite(DB_PATH)
+            chroma_collection = init_chroma()
+            for idx in indices:
+                if not (1 <= idx <= len(candidates)):
+                    print(f"  [X] Indice {idx} hors limites, ignoré.")
+                    continue
+                result_item = candidates[idx - 1]
+                print(f"\n[{idx}] {result_item.get('title', '?')} ({result_item.get('url', '')})")
+                outcome = ingest_web_result(result_item, sqlite_conn, chroma_collection)
+                tag = {"ok": "[OK]", "skip": "[SKIP]", "partial": "[!]", "error": "[X]"}.get(
+                    outcome["status"], "[?]"
+                )
+                print(f"  {tag} {outcome['message']}")
+    else:
+        print("\n(Aucune source candidate à proposer.)")
+
+    print("\n[...] Recherche finale dans la base (question initiale + sources validées)...")
+    chunks = search_chunks(args.question, top_k=args.top_k)
+    print(f"[OK] {len(chunks)} extrait(s) utilisé(s) pour la réponse\n" if chunks
+          else "[!] Aucun extrait trouvé dans la base\n")
+
+    print("=== Réponse ===")
+    stats = {}
+    if args.no_stream:
+        print(ask_llm(args.question, chunks, stats=stats))
+    else:
+        ask_llm(args.question, chunks, on_token=lambda tok: print(tok, end="", flush=True), stats=stats)
+        print()
+    print()
+    print(format_llm_stats(stats))
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Art RAG — ingestion de documents, analyse d'œuvres et recherche sémantique (peinture / histoire de l'art)"
@@ -4871,7 +7147,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command")
 
     # --- gui ---
-    subparsers.add_parser("gui", help="Lance l'interface graphique (CustomTkinter)")
+    p_gui = subparsers.add_parser("gui", help="Lance l'interface graphique (CustomTkinter)")
+    p_gui.add_argument("--mcp-port", type=int, default=0,
+                        help="Démarre aussi un serveur MCP (HTTP streamable, http://127.0.0.1:PORT/mcp) dans ce "
+                             "process, pour piloter l'appli depuis un agent IA (Goose...). Voir art_rag_mcp.py")
+    p_gui.add_argument("--mcp-read-only", action="store_true",
+                        help="Avec --mcp-port : n'expose aucun outil d'écriture dans le RAG")
+
+    # --- mcp ---
+    p_mcp = subparsers.add_parser("mcp", help="Serveur MCP (stdio par défaut) pour piloter l'appli depuis un agent IA")
+    p_mcp.add_argument("--transport", choices=["stdio", "http"], default="stdio")
+    p_mcp.add_argument("--host", default="127.0.0.1")
+    p_mcp.add_argument("--port", type=int, default=8765)
+    p_mcp.add_argument("--read-only", action="store_true", help="N'expose aucun outil d'écriture dans le RAG")
+    p_mcp.add_argument("--home", default="", help="Dossier contenant art_rag.db et chroma_store")
 
     # --- ingest ---
     p_ingest = subparsers.add_parser("ingest", help="Ingère des documents ou une analyse d'œuvre")
@@ -4918,6 +7207,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_chat.add_argument("--image-prompt", action="store_true",
                          help="Force la génération d'un prompt image (JSON, 10 clés) dès le premier message")
 
+    # --- agent ---
+    p_agent = subparsers.add_parser(
+        "agent", help="Diagnostique les lacunes du RAG pour une question, propose des sources web/musées "
+                       "ciblées (validation manuelle avant toute ingestion), puis répond"
+    )
+    p_agent.add_argument("question", type=str, help="La question à investiguer")
+    p_agent.add_argument("--top-k", type=int, default=TOP_K_DEFAULT,
+                          help=f"Nombre d'extraits ChromaDB récupérés par recherche (défaut: {TOP_K_DEFAULT})")
+    p_agent.add_argument("--max-iterations", type=int, default=AGENT_MAX_ITERATIONS,
+                          help=f"Nombre max d'itérations de diagnostic de lacune (défaut: {AGENT_MAX_ITERATIONS})")
+    p_agent.add_argument("--no-stream", action="store_true",
+                          help="Attend la réponse complète avant de l'afficher")
+
     return parser
 
 
@@ -4925,8 +7227,24 @@ def main():
     parser = build_arg_parser()
     args = parser.parse_args()
 
+    # Serveur MCP seul (stdio ou HTTP) : tout est délégué à art_rag_mcp.py. Le module courant est
+    # enregistré sous le nom "art_rag" pour que art_rag_mcp réutilise CE module (une seule copie
+    # des verrous, sémaphores et connexions) au lieu d'en recharger une seconde.
+    if args.command == "mcp":
+        sys.modules.setdefault("art_rag", sys.modules[__name__])
+        import art_rag_mcp
+        art_rag_mcp.main(sys.argv[2:])
+        return
+
     # Sans sous-commande : lance directement l'interface graphique (comportement historique de gui_ingest.py)
     if args.command is None or args.command == "gui":
+        mcp_port = getattr(args, "mcp_port", 0)
+        if mcp_port:
+            # GUI + serveur MCP dans le MÊME process : un seul propriétaire de ChromaDB, et la GUI
+            # voit immédiatement ce que l'agent écrit.
+            sys.modules.setdefault("art_rag", sys.modules[__name__])
+            import art_rag_mcp
+            art_rag_mcp.start_in_background(port=mcp_port, read_only=getattr(args, "mcp_read_only", False))
         launch_gui()
         return
 
@@ -4937,6 +7255,8 @@ def main():
             _run_query(args, parser)
         elif args.command == "chat":
             _run_chat(args, parser)
+        elif args.command == "agent":
+            _run_agent(args, parser)
     except KeyboardInterrupt:
         print("\n[!] Interrompu par l'utilisateur. Les chunks déjà traités sont sauvegardés en base.\n"
               "    Relance exactement la même commande pour reprendre l'ingestion là où elle s'est arrêtée.")

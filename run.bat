@@ -68,7 +68,7 @@ call :check_install chromadb chromadb
 call :check_install trafilatura trafilatura
 call :check_install ddgs ddgs
 call :check_install pillow pillow
-
+call :check_install mcp mcp
 echo.
 
 REM ------------------------------------------------------------
