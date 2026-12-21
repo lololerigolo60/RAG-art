@@ -12,3 +12,7 @@ art_rag.db-wal
 chroma_store/
 documents/
 images/
+
+# Generated exploration output — 7.4 MB of images and run logs, nothing imports them
+templates/images/
+*.log

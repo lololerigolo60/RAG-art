@@ -1,0 +1,18 @@
+[
+  {"artiste":"Andy Warhol","oeuvre":"Campbell's Soup Cans","annee":"1962","technique":"huile sur toile (32 toiles)","courant":"Pop Art",
+   "url":"https://thumb.wikimedia.org/wikipedia/commons/thumb/0/07/Andy_Warhol_Campbell%27s_Soup_Cans_%28MoMA_-_New_York%29.jpg/1280px-Andy_Warhol_Campbell%27s_Soup_Cans_%28MoMA_-_New_York%29.jpg"},
+  {"artiste":"Andy Warhol","oeuvre":"Marilyn Diptych","annee":"1962","technique":"sérigraphie sur toile","courant":"Pop Art",
+   "url":"https://thumb.wikimedia.org/wikipedia/en/thumb/8/87/Marilyndiptych.jpg/1280px-Marilyndiptych.jpg"},
+  {"artiste":"Andy Warhol","oeuvre":"Eight Elvises","annee":"1963","technique":"peinture acrylique et sérigraphie","courant":"Pop Art",
+   "url":"https://thumb.wikimedia.org/wikipedia/en/thumb/b/be/Eight_Elvises.jpg/1280px-Eight_Elvises.jpg"},
+  {"artiste":"Roy Lichtenstein","oeuvre":"Whaam!","annee":"1963","technique":"huile sur toile, pointillés Ben-Day","courant":"Pop Art",
+   "url":"https://upload.wikimedia.org/wikipedia/commons/d/da/Whaam!_-_Roy_Lichenstein.jpg"},
+  {"artiste":"Roy Lichtenstein","oeuvre":"Drowning Girl","annee":"1963","technique":"acrylique sur toile, pointillés Ben-Day","courant":"Pop Art",
+   "url":"https://commons.wikimedia.org/wiki/Special:FilePath/Drowning_Girl_Thought_Bubble.png"},
+  {"artiste":"Robert Indiana","oeuvre":"LOVE","annee":"1964","technique":"céramique émaillée (assemblage)","courant":"Pop Art",
+   "url":"https://commons.wikimedia.org/wiki/Special:FilePath/Love_by_Robert_Indiana_01.jpg"},
+  {"artiste":"Richard Hamilton","oeuvre":"Just what is it that makes today's homes so different, so appealing?","annee":"1956","technique":"collage sur bois","courant":"Pop Art",
+   "url":"https://upload.wikimedia.org/wikipedia/en/f/ff/Hamilton-appealing2.jpg"},
+  {"artiste":"Claes Oldenburg","oeuvre":"sculpture soft (Gurze and Dash)","annee":"1960s","technique":"sculpture soft (tissu garni)","courant":"Pop Art",
+   "url":"https://upload.wikimedia.org/wikipedia/commons/2/2b/GurzeandDash.jpg"}
+]
